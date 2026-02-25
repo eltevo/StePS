@@ -3,7 +3,7 @@
 # StePS - STEreographically Projected cosmological Simulations
 
 <p align="center">
-  <a href="StePS/CHANGELOG.md"><img src="https://img.shields.io/badge/version-v2.0.1.0-brightgreen.svg" alt="Version"></a>
+  <a href="StePS/CHANGELOG.md"><img src="https://img.shields.io/badge/version-v3.0.0.0-brightgreen.svg" alt="Version"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-GPL--2.0--or--later-blue.svg" alt="License"></a>
   <a href="https://en.cppreference.com/cpp/17"><img src="https://img.shields.io/badge/C%2B%2B-17-00599C.svg" alt="Language"></a>
   <a href="https://docs.nvidia.com/cuda/archive/13.2.0/"><img src="https://img.shields.io/badge/CUDA-13.2-brightgreen.svg" alt="Language"></a>
@@ -21,7 +21,7 @@ StePS is a cosmological $N$-body code for compactified, infinite‑domain simula
 
 In $\mathbb{R}^3$, inverse stereographic compactification delivers smoothly decreasing resolution with radius, capturing small‑scale physics near the origin while preserving long‑wavelength modes across the full volume with isotropic outer boundaries. In $\mathrm{S}^1\times\mathbb{R}^2$, the same compactification applied to the transverse plane yields a cylindrical zoom‑in: one axis remains periodic, and the non‑periodic directions have open, isotropic boundaries. This naturally targets systems with axial symmetry (e.g., cosmic filaments and related anisotropic setups, or anisotropic cosmological models) while still sampling rare, massive structures over large effective volumes.
 
-StePS provides a direct $\mathcal{O}(N^2)$ multi-GPU‑accelerated gravity solver for maximal accuracy and a Barnes-Hut octree $\mathcal{O}(N\log N)$ solver for large CPU clusters. StePS is the first public code to support both zoom-in $\mathbb{R}^3$ and $\mathrm{S}^1\times\mathbb{R}^2$ cosmological simulations&mdash;alongside with the conventional $\mathrm{T}^3$&mdash;in one open‑source package.
+StePS provides direct $\mathcal{O}(N^2)$ and Barnes-Hut octree $\mathcal{O}(N\log N)$ gravity solvers for CPUs and CUDA GPUs. StePS is the first public code to support both zoom-in $\mathbb{R}^3$ and $\mathrm{S}^1\times\mathbb{R}^2$ cosmological simulations&mdash;alongside with the conventional $\mathrm{T}^3$&mdash;in one open‑source package.
 
 Example $\mathrm{S}^1\times\mathbb{R}^2$ simulation data: [eltevo.github.io](https://eltevo.github.io/projects/cylindrical-simulations/)
 
@@ -98,7 +98,7 @@ Several features are selected at compile time in the `Makefile`. The most import
 | *(no boundary flag)* | Non-periodic $\mathbb{R}^3$ mode (default) |
 | `-DPERIODIC` | Fully periodic $\mathrm{T}^3$ mode |
 | `-DPERIODIC_Z` | Cylindrical $\mathrm{S}^1\times\mathbb{R}^2$ mode |
-| `-DUSE_BH=0.25` | Barnes-Hut octree solver with the given opening angle (CPU) |
+| `-DUSE_BH=0.25` | Barnes-Hut octree solver with the given opening angle (CPU or CUDA) |
 | `-DUSE_SINGLE_PRECISION` | 32-bit force calculation (faster, lower memory) |
 | `-DHAVE_HDF5` | Enable HDF5 I/O (on by default) |
 | `-DCOSMOPARAM=0` | Background cosmology: 0 = ΛCDM, 1 = wCDM, 2 = CPL, -1 = tabulated |
@@ -124,6 +124,8 @@ mpirun -np 1 ./build/StePS ./examples/LCDM_SP_1860_com_VOI100.param
 Runnable example parameter files and initial conditions are provided in [`StePS/examples/`](StePS/examples/). Full documentation&mdash;including every compile-time option, the parameter-file reference, and the output formats&mdash;is available in [`StePS/README.md`](StePS/README.md).
 
 ## Visualizations
+
+![StePS cylindrical simulation #1, center](Images/CylindricalExampleCenter.gif "StePS simulation of structure formation in cylindrical topology with standard LCDM cosmology.")
 
 ![StePS cylindrical simulation #1, slice](Images/Example_simulation1_R480Mpc_slice.png "A slice from the density field in the StePS example simulation #1")
 

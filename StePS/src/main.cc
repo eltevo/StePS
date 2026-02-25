@@ -20,10 +20,14 @@
 #include <omp.h>
 #include <time.h>
 #include <algorithm>
+#include <climits>
 #include <unistd.h>
 #include <cstring>
 #include "mpi.h"
 #include "global_variables.h"
+#ifdef POINCARE_DODECAHEDRAL
+#include "pds_group.h"
+#endif
 #ifdef HAVE_HDF5
 #include <hdf5.h>
 #endif
@@ -51,6 +55,7 @@ bool ForceError = false;
 int N_saved_ics = 0; //number of saved ICs, only used for naming the output files when testing the force accuracy.
 
 int n_GPU; //number of cuda capable GPUs
+int HOST_OMP_THREADS = 1; //see global_variables.h
 int numtasks, rank; //Variables for MPI
 
 MPI_Status Stat;
@@ -82,6 +87,10 @@ double *out_list; //Output redshits
 double *r_bin_limits; //bin limints in Dc for redshift cone simulations
 int out_list_size; //Number of output redshits
 unsigned int N_snapshot; //number of written out snapshots
+int RESTART;
+double restart_time;
+bool restart_has_time;
+long long restart_cone_count;
 bool save_accelerations = false; //bool variable to decide whether to save accelerations, only true if SAVE_ACCELERATIONS is defined
 
 //timing and workload-balance variables
@@ -109,6 +118,15 @@ double Omega_b,Omega_lambda,Omega_dm,Omega_r,Omega_k,Omega_m,H0,Hubble_param, De
 	REAL *T3_EWALD_FORCE_TABLE; //Ewald force correction lookup table for T^3 topology
 	char ewaldfilepath[0x100];
 	int N_EWALD_FORCE_GRID; //size of the ewald force lookup table
+#endif
+#if defined(POINCARE_DODECAHEDRAL)
+	//Variables only used in S^3/I* (Poincare Dodecahedral Space) simulations
+	REAL *PDS_Q;                 //4D quaternion positions (4*N REAL values)
+	int   PDS_Q_FROM_IC = 0;     //1 if PDS_Q came from /PartType1/Quaternions (authoritative)
+	#ifdef PDS_INTRINSIC
+	REAL *PDS_U;                 //4D tangent peculiar velocity (4*N), U _|_ q
+	#endif
+	REAL  PDS_R_CURV;            //curvature radius of S^3 in internal length units (Mpc)
 #endif
 #if defined(PERIODIC_Z)
 	//Variables only used in S^1 x R^2 simulations
@@ -138,7 +156,7 @@ double Omega_b,Omega_lambda,Omega_dm,Omega_r,Omega_k,Omega_m,H0,Hubble_param, De
 	int N_radial_bh_force_correction; //number of particles used in the radial BH force correction
 	int RADIAL_BH_FORCE_TABLE_ITERATION; //number of iterations for the radial BH force correction table calculation (only used in randomised BH force calculation)
 	bool USE_RADIAL_BH_CORRECTION; //true, if the radial BH force correction table is ready to use
-	#if !defined(PERIODIC)
+	#if !defined(PERIODIC) && !defined(POINCARE_DODECAHEDRAL)
 		char RADIAL_BH_FORCE_CORRECTION_PATH[0x100]; //output file path for the radial BH force correction table
 	#endif
 #endif
@@ -147,14 +165,15 @@ double sigma=1;
 bool Allocate_memory; //if true, memory will be allocated for the next loaded snapshot. if false, the memory is already allocated.
 REAL* M;//Particle mass
 REAL* SOFT_LENGTH; //particle softening lengths
-REAL M_tmp;
 double a, a_start,a_prev,a_tmp;//Scalefactor, scalefactor at the starting time, previous scalefactor
 double Omega_m_eff; //Effective Omega_m
 double delta_a;
 
-
 // function declarations
 void read_param(FILE *param_file);
+int prepare_restart();
+int restore_restart_cone();
+bool restart_finite(double value);
 void step(REAL* x, REAL* v, REAL* F);
 void calculate_softening_length(REAL *SOFT_LENGTH, REAL *M, int N);
 void forces(REAL* x, REAL* F, int ID_min, int ID_max);
@@ -169,14 +188,14 @@ REAL kahan_sum(const REAL *array, size_t N);
 //Functions used in MPI parallelisation
 void BCAST_global_parameters();
 void BCAST_MPI_particle_ranges();
-#ifdef USE_BH
+#if defined(USE_BH) && !defined(PERIODIC) && !defined(POINCARE_DODECAHEDRAL)
 void get_radial_bh_force_correction_table(REAL *RADIAL_BH_FORCE_TABLE, int *RADIAL_BH_N_TABLE, int TABLE_SIZE, REAL *F, REAL *x, int N);
 #endif
 #ifdef PERIODIC
 int ewald_space(REAL R, int ewald_index[][4]);
 void calculate_t3_ewald_lookup_table(int Ngrid, REAL L, REAL alpha, int realspace_el, int recspace_el, int realspace_ewald_index[][4], int recspace_ewald_index[][4], REAL rel_cut, REAL rec_cut, REAL *T3_EWALD_FORCE_TABLE);
-int save_t3_ewald_lookup_table(const char *filename, int Ngrid, const REAL *T3_EWALD_FORCE_TABLE);
-int load_t3_ewald_lookup_table(const char *filename, int *Ngrid, REAL **table_out);
+int save_t3_ewald_lookup_table(const char *filename, int Ngrid, REAL boxsize, const REAL *T3_EWALD_FORCE_TABLE);
+int load_t3_ewald_lookup_table(const char *filename, int *Ngrid, REAL boxsize, REAL **table_out);
 #elif defined(PERIODIC_Z) && !defined(PERIODIC_Z_NOLOOKUP)
 //Functions for S^1 x R^2 Ewald summation
 void calculate_S1R2ewald_correction_table(int Nrho, int Nz, REAL rho_max, REAL Lz, REAL alpha, int nmax, int mmax, REAL*& S1R2_EWALD_FORCE_TABLE);
@@ -184,6 +203,10 @@ void calculate_S1R2ewald_correction_table(int Nrho, int Nz, REAL rho_max, REAL L
 int load_s1r2_ewald_lookup_table(const char *filename, int *Nrho_grid, int *Nz_grid, REAL **table_out);
 int save_s1r2_ewald_lookup_table(const char *filename, int Nrho_grid, int Nz_grid, const REAL *S1R2_EWALD_FORCE_TABLE);
 #endif
+#elif defined(POINCARE_DODECAHEDRAL)
+//Functions for S^3/I* (Poincare Dodecahedral Space) simulations
+//(exact 120-image summation; no Ewald lookup table is needed on the compact S^3)
+void forces_pds(REAL *q, REAL *F, int ID_min, int ID_max);
 #endif
 #if defined(PERIODIC_Z)
 //Functions for direct periodic S^1 x R^2 real space force calculation
@@ -197,6 +220,11 @@ void set_REAL_array_to_zero(REAL *array, int N);
 int file_exist(char *file_name);
 int dir_exist(char *dir_name);
 int load_IC(char *IC_FILE, int IC_FORMAT);
+int select_restart_output_time(double time, double scale, int *index, double *next, REAL *interval);
+#if defined(USE_BH) && !defined(PERIODIC) && !defined(POINCARE_DODECAHEDRAL)
+bool load_radial_bh_table(const char *path, int *particle_count);
+bool save_radial_bh_table(const char *path, int particle_count);
+#endif
 int read_OUT_LST();
 void write_redshift_cone(REAL *x, REAL *v, double *limits, int z_index, int delta_z_index, int ALL);
 void write_ascii_snapshot(REAL* x, REAL *v);
@@ -211,6 +239,87 @@ void write_header_attributes_in_hdf5(hid_t handle);
 #if COSMOPARAM==-1
 void read_expansion_history(char* filename);
 #endif
+
+int select_restart_output_time(double time, double scale, int *index, double *next, REAL *interval)
+{
+	double end = COSMOLOGY == 1 && COMOVING_INTEGRATION == 0 ? a_max / UNIT_T : a_max;
+	if(!restart_finite(end) || !restart_finite(time) || !restart_finite(scale) || scale <= 0)
+	{
+		fprintf(stderr, "Error: invalid restart time, scale factor, or simulation end.\n");
+		return -1;
+	}
+	if((COSMOLOGY == 1 && COMOVING_INTEGRATION == 1 ? scale : time) >= end)
+	{
+		fprintf(stderr, "Error: restart snapshot is already at or beyond the simulation end.\n");
+		return -1;
+	}
+	if(REDSHIFT_CONE == 1 && (HAVE_OUT_LIST == 0 || OUTPUT_TIME_VARIABLE != 1))
+	{
+		fprintf(stderr, "Error: redshift-cone restart requires a redshift output list.\n");
+		return -1;
+	}
+	double current = OUTPUT_TIME_VARIABLE == 1 ? 1.0 / scale - 1.0 : time;
+	if(HAVE_OUT_LIST == 1)
+	{
+		int length = out_list_size + (OUTPUT_TIME_VARIABLE == 1 ? 1 : 0);
+		*index = 0;
+		while(*index < length &&
+		      (OUTPUT_TIME_VARIABLE == 1 ? out_list[*index] >= current : out_list[*index] <= current))
+			++*index;
+		if(*index >= length)
+		{
+			if(OUTPUT_TIME_VARIABLE == 1)
+			{
+				fprintf(stderr, "Error: no output redshift remains after the restart snapshot.\n");
+				return -1;
+			}
+			*next = end;
+		}
+		else
+			*next = out_list[*index];
+	}
+	else
+	{
+		double spacing = OUTPUT_TIME_VARIABLE == 0 && COSMOLOGY == 1 ? H_OUT / UNIT_T : H_OUT;
+		if(!restart_finite(spacing) || !(spacing > 0))
+		{
+			fprintf(stderr, "Error: restart requires a positive output interval.\n");
+			return -1;
+		}
+		*interval = (REAL)spacing;
+		spacing = *interval;
+		if(!restart_finite(spacing) || !(spacing > 0))
+		{
+			fprintf(stderr, "Error: restart output interval is not representable.\n");
+			return -1;
+		}
+		double first = COSMOLOGY == 0 ? spacing :
+		               (OUTPUT_TIME_VARIABLE == 0 ? FIRST_T_OUT / UNIT_T : FIRST_T_OUT);
+		if(!restart_finite(first))
+		{
+			fprintf(stderr, "Error: invalid first output time for restart.\n");
+			return -1;
+		}
+		if(OUTPUT_TIME_VARIABLE == 1)
+		{
+			double steps = first >= current ? floor((first - current) / spacing) + 1 : 0;
+			*next = first - steps * spacing;
+			if(*next >= current) *next -= spacing;
+		}
+		else
+		{
+			double steps = first <= current ? floor((current - first) / spacing) + 1 : 0;
+			*next = first + steps * spacing;
+			if(*next <= current) *next += spacing;
+		}
+	}
+	if(!restart_finite(*next))
+	{
+		fprintf(stderr, "Error: invalid next output time for restart.\n");
+		return -1;
+	}
+	return 0;
+}
 
 int main(int argc, char *argv[])
 {
@@ -257,12 +366,9 @@ int main(int argc, char *argv[])
 	{
 		printf("\tUsing CUDA capable GPUs for force calculation.\n");
 	}
-	#ifdef USE_BH
+	#if defined(USE_BH) && defined(POINCARE_DODECAHEDRAL)
 	if(rank == 0)
-	{
-		fprintf(stderr,"\nError: Barnes-Hut octree force calculation is not (yet) implemented on CUDA capable GPUs.\nPlease recompile StePS without the USE_BH or USE_CUDA option.\nExiting...\n");
-	}
-	return (-1);
+		printf("\tForce calculation: PDS Barnes-Hut tree on GPU(s).\n");
 	#endif
 	#endif
 	#ifdef GLASS_MAKING
@@ -313,10 +419,23 @@ int main(int argc, char *argv[])
 			#endif
 		}
 		#endif
+	#elif defined(POINCARE_DODECAHEDRAL)
+		if(rank == 0)
+		{
+			printf("\tPoincare Dodecahedral Space topology. (S^3/I* space)\n");
+			#ifdef PDS_INTRINSIC
+				printf("\t\tUsing intrinsic quaternion operations during the KDK integration.\n");
+				printf("\t\tNote: The free particles are drifted along the geodesics of S^3.\n");
+			#else
+				printf("\t\tThe KDK integrator uses flat Euclidean arithmetic: the drift space is Euclidean.\n");
+				printf("\t\tNote: This is an approximation, but it is accurate enough for large curvature radii.\n");
+			#endif
+		}
 	#else
 	if(rank == 0)
 		printf("\tNon-periodic boundary conditions. (R^3 topological manifold)\n");
 	#endif
+
 	#if defined(USE_BH)
 	THETA = (REAL) USE_BH; //Opening angle for the octree
 	#if !defined(RANDOMIZE_BH)
@@ -390,6 +509,7 @@ int main(int argc, char *argv[])
 	#endif
 	int i,j;
 	int CONE_ALL=0;
+	t = 0;
 	Allocate_memory = true; //Before loading the first snapshot, memory will be allocated for the particle data arrays.
 	N_snapshot = 0; //The snapshot start number is 0 by default
 	TIME_LIMIT_IN_MINS = 0; //There is no wall-clock time limit by default
@@ -427,15 +547,62 @@ int main(int argc, char *argv[])
 		}
 		FILE *param_file;
 		param_file = fopen(argv[1], "r");
+		if(!param_file)
+		{
+			fprintf(stderr, "Error: cannot open parameter file %s.\n", argv[1]);
+			MPI_Abort(MPI_COMM_WORLD, 1);
+		}
 		read_param(param_file);
+		if(RESTART == -2)
+		{
+			fprintf(stderr, "Error: the requested OUTPUT_FORMAT is unavailable for restart.\n");
+			MPI_Abort(MPI_COMM_WORLD, 1);
+		}
+		if(RESTART != 0 && RESTART != 1)
+		{
+			fprintf(stderr, "Error: RESTART must be 0 or 1.\n");
+			MPI_Abort(MPI_COMM_WORLD, 1);
+		}
 		if(dir_exist(OUT_DIR) == 0)
 		{
 			fprintf(stderr, "Error: The %s output directory does not exist!\nExiting.\n",OUT_DIR);
-			return (-1);
+			MPI_Abort(MPI_COMM_WORLD, 1);
 		}
+		#if defined(PERIODIC) || defined(PERIODIC_Z) || defined(POINCARE_DODECAHEDRAL)
+		if(RESTART == 1 && REDSHIFT_CONE == 1)
+		{
+			fprintf(stderr, "Error: redshift-cone restart requires an R^3 build.\n");
+			MPI_Abort(MPI_COMM_WORLD, 1);
+		}
+		#endif
+		if(RESTART == 1 && prepare_restart() != 0)
+			MPI_Abort(MPI_COMM_WORLD, 1);
+		if(IC_FORMAT == 1 && H0_INDEPENDENT_UNITS == 0)
+			fprintf(stderr, "Warning: Gadget2 binary input positions and masses use Mpc/h and 10^10 Msol/h; output positions and masses use Mpc and 10^11 Msol.\n");
 	}
 	fflush(stdout);
 	BCAST_global_parameters();
+	if(RESTART == 1)
+		MPI_Bcast(&t, 1, MPI_INT, 0, MPI_COMM_WORLD);
+	// Warn if IS_PERIODIC in the parameter file is inconsistent with the compiled topology.
+	// IS_PERIODIC > 0 in a non-periodic binary, or IS_PERIODIC == 0 in a periodic binary,
+	// will silently use the wrong force kernel.
+	if(rank == 0)
+	{
+		#if defined(PERIODIC)
+		if(IS_PERIODIC == 0)
+			printf("\nWARNING: IS_PERIODIC=0 in the parameter file, but this binary was compiled for T^3 (PERIODIC). The T^3 force kernel will be used.\n\n");
+		#elif defined(PERIODIC_Z)
+		if(IS_PERIODIC == 0)
+			printf("\nWARNING: IS_PERIODIC=0 in the parameter file, but this binary was compiled for S^1 x R^2 (PERIODIC_Z). The cylindrical force kernel will be used.\n\n");
+		#elif defined(POINCARE_DODECAHEDRAL)
+		if(IS_PERIODIC == 0)
+			printf("\nWARNING: IS_PERIODIC=0 in the parameter file, but this binary was compiled for S^3/I* (POINCARE_DODECAHEDRAL). The PDS force kernel will be used.\n\n");
+		#else
+		if(IS_PERIODIC > 0)
+			printf("\nWARNING: IS_PERIODIC=%d in the parameter file, but this binary was compiled for open boundaries (R^3). Periodic forces will NOT be applied.\n\n", IS_PERIODIC);
+		#endif
+	}
 	if(rank == 0)
 	{
 		//allocating memory for the MPI timing array with malloc, and setting the values to 1.0
@@ -510,14 +677,30 @@ int main(int argc, char *argv[])
 				}
 				#ifdef HAVE_HDF5
 					//if we have HDF5, we save/load the Ewald table in HDF5 format				
-					if(snprintf(ewaldfilepath, sizeof(ewaldfilepath), "%s%s", OUT_DIR, EwaldTableFile) < 0)
+					int path_length = snprintf(ewaldfilepath, sizeof(ewaldfilepath), "%s%s", OUT_DIR, EwaldTableFile);
+					if(path_length < 0 || (size_t)path_length >= sizeof(ewaldfilepath))
 					{
 						fprintf(stderr, "Error: The name of the ewald table got truncated.\nAborting.\n");
 						abort();
 					}
-					if(file_exist(ewaldfilepath) == 0)
+					bool table_loaded = false;
+					if(file_exist(ewaldfilepath))
 					{
-						printf("Ewald lookup table file (%s) not found.\nCalculating new lookup table...\n", ewaldfilepath);
+						REAL *loaded_table = NULL;
+						printf("Ewald lookup table file (%s) found. Loading...\n", ewaldfilepath);
+						if(load_t3_ewald_lookup_table(ewaldfilepath, &N_EWALD_FORCE_GRID, L, &loaded_table) == 0)
+						{
+							free(T3_EWALD_FORCE_TABLE);
+							T3_EWALD_FORCE_TABLE = loaded_table;
+							table_loaded = true;
+							printf("Ewald lookup table loaded with grid size %i.\n", N_EWALD_FORCE_GRID);
+						}
+						else
+							fprintf(stderr, "Warning: Ewald lookup table is invalid or incompatible; regenerating %s.\n", ewaldfilepath);
+					}
+					if(!table_loaded)
+					{
+						printf("Calculating new Ewald lookup table...\n");
 						double EWALD_omp_start_time = omp_get_wtime(); //Timing
 						number_of_ewald_real_space_indexes = ewald_space(rel_cut+1,ewald_real_space_indexes); //real space indexes
 						number_of_ewald_reciprocal_space_indexes = ewald_space(rec_cut+2,ewald_reciprocal_space_indexes); //reciprocal space indexes
@@ -526,20 +709,11 @@ int main(int argc, char *argv[])
 						double EWALD_omp_end_time = omp_get_wtime(); //Timing
 						printf("Ewald lookup table calculation finished. Wall-clock time = %fs.\n", EWALD_omp_end_time-EWALD_omp_start_time);
 						printf("Ewald lookup table calculated.\nSaving into %s\n", ewaldfilepath);
-						save_t3_ewald_lookup_table(ewaldfilepath, N_EWALD_FORCE_GRID, T3_EWALD_FORCE_TABLE);
-					}
-					else
-					{
-						printf("Ewald lookup table file (%s) found.\nLoading lookup table from file...\n", ewaldfilepath);
-						double EWALD_omp_start_time = omp_get_wtime(); //Timing
-						if(load_t3_ewald_lookup_table(ewaldfilepath, &N_EWALD_FORCE_GRID, &T3_EWALD_FORCE_TABLE)!=0)
+						if(save_t3_ewald_lookup_table(ewaldfilepath, N_EWALD_FORCE_GRID, L, T3_EWALD_FORCE_TABLE) != 0)
 						{
-							fprintf(stderr, "Error: Failed to load the Ewald lookup table from file %s\nAborting.\n", ewaldfilepath);
-							return(-2);
+							fprintf(stderr, "Error: Failed to save Ewald lookup table to %s.\n", ewaldfilepath);
+							MPI_Abort(MPI_COMM_WORLD, 1);
 						}
-						printf("Ewald lookup table loaded from file %s with grid size %i.\n", ewaldfilepath, N_EWALD_FORCE_GRID);
-						double EWALD_omp_end_time = omp_get_wtime(); //Timing
-						printf("Ewald lookup table loading finished. Wall-clock time = %fs.\n", EWALD_omp_end_time-EWALD_omp_start_time);
 					}
 				#else
 					printf("HDF5 support not compiled in.\nCalculating new Ewald lookup table...\n");
@@ -550,11 +724,7 @@ int main(int argc, char *argv[])
 					double EWALD_omp_end_time = omp_get_wtime(); //Timing
 					printf("Ewald lookup table calculation finished. Wall-clock time = %fs.\n", EWALD_omp_end_time-EWALD_omp_start_time);
 				#endif
-				#ifndef USE_CUDA
-					printf("Ewald lookup table interpolation order: %i\n\n", EWALD_INTERPOLATION_ORDER);
-				#else
-					printf("Ewald lookup table interpolation order is always 4 on GPUs in T^3 topological manifolds.\n\n");
-				#endif
+				printf("Ewald lookup table interpolation order: %i\n\n", EWALD_INTERPOLATION_ORDER);
 				fflush(stdout);
 			}
 			//Bcasting the N_EWALD_FORCE_GRID variable to all MPI threads
@@ -799,6 +969,31 @@ int main(int argc, char *argv[])
 				S1R2_EWALD_FORCE_TABLE[1]=0.0;
 			#endif
 		}
+	#elif defined(POINCARE_DODECAHEDRAL)
+		// Initialise the binary icosahedral group I* (120 unit quaternions).
+		// pds_init() is idempotent; must be called before any pds_wrap / pds_in_domain.
+		pds_init();
+		if(IS_PERIODIC < 1)
+		{
+			if(rank == 0)
+				fprintf(stderr, "Error: Bad boundary conditions were set in the paramfile!\nThis executable runs Poincare Dodecahedral Space (S^3/I*) simulations only.\nExiting.\n");
+			fflush(stdout);
+			return (-2);
+		}
+		if(IS_PERIODIC >= 2)
+		{
+			//Exact image summation: S^3 is compact, the 120-element I* image sum is
+			//finite and exact, so no Ewald lookup table is needed.  The background-
+			//compensated kernel is used (the bare kernel sum over the antipodal +-g
+			//image pairs would cancel identically; see pds_group.h).
+			if(rank == 0)
+				printf("PDS (S^3/I*) exact 120-image force summation is on (background-compensated kernel).\n");
+		}
+		else
+		{
+			if(rank == 0)
+				printf("PDS (S^3/I*) nearest-image-only mode (background-compensated kernel, no image summation).\n");
+		}
 	#else
 		if(IS_PERIODIC  != 0)
 		{
@@ -869,10 +1064,67 @@ int main(int argc, char *argv[])
 		}
 	}
 	fflush(stdout);
-	#if defined(USE_BH) && !defined(PERIODIC)
+	HOST_OMP_THREADS = omp_get_max_threads();
+	#ifdef USE_CUDA
+	if(argc == 3)
+	{
+		n_GPU = atoi(argv[2]);
+		if(rank == 0)
+			printf("Using %i cuda capable GPU per MPI task.\n\n", n_GPU);
+	}
+	else
+	{
+		n_GPU = 1;
+	}
+	#endif
+	#if defined(USE_BH) && !defined(PERIODIC) && !defined(POINCARE_DODECAHEDRAL)
+	bool radial_bh_ic_loaded = false;
 	USE_RADIAL_BH_CORRECTION = false; //The radial BH force table iteration is not done yet
 	if(RADIAL_BH_FORCE_CORRECTION == 1)
 	{
+		if(!(RADIAL_BH_FORCE_TABLE = (REAL*)malloc(RADIAL_BH_FORCE_TABLE_SIZE*sizeof(REAL))))
+		{
+			fprintf(stderr, "MPI task %i: failed to allocate memory for RADIAL_BH_FORCE_TABLE.\n", rank);
+			MPI_Abort(MPI_COMM_WORLD, 1);
+		}
+		int radial_bh_cache_loaded = 0;
+		if(rank == 0)
+		{
+			int path_length = snprintf(RADIAL_BH_FORCE_CORRECTION_PATH, sizeof(RADIAL_BH_FORCE_CORRECTION_PATH),
+			                           "%s%s", OUT_DIR, "radial_bh_force_table.dat");
+			if(path_length < 0 || (size_t)path_length >= sizeof(RADIAL_BH_FORCE_CORRECTION_PATH))
+			{
+				fprintf(stderr, "Error: radial BH force correction path is too long.\n");
+				MPI_Abort(MPI_COMM_WORLD, 1);
+			}
+			if(load_radial_bh_table(RADIAL_BH_FORCE_CORRECTION_PATH, &N_radial_bh_force_correction))
+			{
+				if(load_IC(IC_FILE, IC_FORMAT) != 0)
+				{
+					fprintf(stderr, "Error: failed to load initial conditions from %s.\n", IC_FILE);
+					MPI_Abort(MPI_COMM_WORLD, 1);
+				}
+				if(N == N_radial_bh_force_correction)
+				{
+					radial_bh_cache_loaded = 1;
+					radial_bh_ic_loaded = true;
+					printf("Loaded radial BH force correction table from %s.\n\n", RADIAL_BH_FORCE_CORRECTION_PATH);
+				}
+				else
+				{
+					fprintf(stderr, "Radial BH force table particle count (%i) differs from the IC (%i); regenerating.\n\n",
+					        N_radial_bh_force_correction, N);
+					free(x); free(v); free(F); free(M); free(SOFT_LENGTH);
+					Allocate_memory = true;
+				}
+			}
+			else if(file_exist(RADIAL_BH_FORCE_CORRECTION_PATH))
+				fprintf(stderr, "Radial BH force table %s is incompatible or invalid; regenerating.\n",
+				        RADIAL_BH_FORCE_CORRECTION_PATH);
+		}
+		MPI_Bcast(&radial_bh_cache_loaded, 1, MPI_INT, 0, MPI_COMM_WORLD);
+		if(!radial_bh_cache_loaded)
+		{
 		if(rank == 0)
 		{
 			if(file_exist(GLASS_FILE_FOR_BH_FORCE_CORRECTION) == 0 && strcmp(GLASS_FILE_FOR_BH_FORCE_CORRECTION, "None") != 0)
@@ -909,7 +1161,7 @@ int main(int argc, char *argv[])
 			}
 			//Calculating softening lengths for the radial BH force correction
 			//Converting units, if needed
-			if(H0_INDEPENDENT_UNITS != 0 && COSMOLOGY == 1)
+			if(H0_INDEPENDENT_UNITS != 0 && COSMOLOGY == 1 && IC_FORMAT != 1)
 			{
 				if(H0==0.0)
 				{
@@ -981,7 +1233,7 @@ int main(int argc, char *argv[])
 			Allocate_memory = false; //Now the memory is already allocated for the particle data arrays.
 		}
 		//Bcasting the particle data
-		#ifdef SINGLE_PRECISION
+		#ifdef USE_SINGLE_PRECISION
 			MPI_Bcast(&M_min,1,MPI_FLOAT,0,MPI_COMM_WORLD);
 			MPI_Bcast(&rho_part,1,MPI_FLOAT,0,MPI_COMM_WORLD);
 			MPI_Bcast(x,3*N,MPI_FLOAT,0,MPI_COMM_WORLD);
@@ -1022,14 +1274,15 @@ int main(int argc, char *argv[])
 				//saving the lookup table to a file
 				char CYLINDRICAL_LOOKUP_TABLE_FILENAME[] = "radial_force_table_chang.dat";
 				char CYLINDRICAL_LOOKUP_TABLE_HEADER[128];
-				sprintf(CYLINDRICAL_LOOKUP_TABLE_HEADER, "# Radial force compensation table based on Chang (1988)\n# r[Mpc]    F_r(r,L=%.1f*Lsim)/F_r(L=inf)", 2*ewald_cut);
+				sprintf(CYLINDRICAL_LOOKUP_TABLE_HEADER, "# Radial force compensation table based on Chang (1988)\n# r[%s]    F_r(r,L=%.1f*Lsim)/F_r(L=inf)", H0_INDEPENDENT_UNITS ? "Mpc/h" : "Mpc", 2*ewald_cut);
 				if(snprintf(CYLINDRICAL_LOOKUP_TABLE_PATH, sizeof(CYLINDRICAL_LOOKUP_TABLE_PATH), "%s%s", OUT_DIR, CYLINDRICAL_LOOKUP_TABLE_FILENAME) < 0)
 				{
 					fprintf(stderr, "Error: The name of the ewald table got truncated.\nAborting.\n");
 					abort();
 				}
 				printf("Saving the radial BH force correction table into %s\n\n", CYLINDRICAL_LOOKUP_TABLE_PATH);
-				save_function_to_ascii_table(CYLINDRICAL_LOOKUP_TABLE_PATH, Rsim/(REAL)RADIAL_FORCE_TABLE_SIZE, Rsim, Rsim/(REAL)RADIAL_FORCE_TABLE_SIZE, RADIAL_FORCE_TABLE, RADIAL_FORCE_TABLE_SIZE, CYLINDRICAL_LOOKUP_TABLE_HEADER);
+				REAL output_radius = H0_INDEPENDENT_UNITS ? Rsim*(REAL)(H0*UNIT_V/100.0) : Rsim;
+				save_function_to_ascii_table(CYLINDRICAL_LOOKUP_TABLE_PATH, output_radius/(REAL)RADIAL_FORCE_TABLE_SIZE, output_radius, output_radius/(REAL)RADIAL_FORCE_TABLE_SIZE, RADIAL_FORCE_TABLE, RADIAL_FORCE_TABLE_SIZE, CYLINDRICAL_LOOKUP_TABLE_HEADER);
 			}
 		#elif defined(PERIODIC_Z)
 			// in cylindrically symmetric (S^1xR^2) simulations, the radial force is proportional to the mass in a unit cylinder
@@ -1060,12 +1313,6 @@ int main(int argc, char *argv[])
 			// in spherically symmetric (R^3) simulations, the radial force is proportional to the mass in a unit sphere
 			mass_in_unit_sphere = (REAL) (4.0*pi*rho_crit*Omega_m/3.0);
 		#endif
-		// Allocating memory for the radial BH force correction table on all threads
-		if(!(RADIAL_BH_FORCE_TABLE = (REAL*)malloc(RADIAL_BH_FORCE_TABLE_SIZE*sizeof(REAL))))
-		{
-			fprintf(stderr, "MPI task %i: failed to allocate memory for RADIAL_BH_FORCE_TABLE.\n", rank);
-			exit(-2);
-		}
 		if(!(RADIAL_BH_N_TABLE = (int*)malloc(RADIAL_BH_FORCE_TABLE_SIZE*sizeof(int))))
 		{
 			fprintf(stderr, "MPI task %i: failed to allocate memory for RADIAL_BH_N_TABLE.\n", rank);
@@ -1174,9 +1421,6 @@ int main(int argc, char *argv[])
 					{
 						MPI_Recv(&force_calc_time, 1, MPI_DOUBLE, i, i, MPI_COMM_WORLD, &Stat);
 						mpi_time_array[i] = force_calc_time;
-						//storing the longest time spent in the force_calc_time variable, to calculate the workload-balance later
-						if(i==1 || force_calc_time > force_calc_time)
-							force_calc_time = force_calc_time;
 					}
 					//Adding the time spent in the force calculation to the mpi_time_array, to calculate the total time spent in the force calculation later
 					force_calc_time = 0.0;
@@ -1237,47 +1481,73 @@ int main(int argc, char *argv[])
 					printf("Warning: No particles in shell %d, setting force to zero.\n", i);
 				}
 			}
-			char radial_bh_force_table_filename[] = "radial_bh_force_table.dat";
-			char RADIAL_BH_FORCE_CORRECTION_HEADER[] = "# Radial BH force correction table\n# r[Mpc]    F_correction[internal units]";
-			if(snprintf(RADIAL_BH_FORCE_CORRECTION_PATH, sizeof(RADIAL_BH_FORCE_CORRECTION_PATH), "%s%s", OUT_DIR, radial_bh_force_table_filename) < 0)
-			{
-				fprintf(stderr, "Error: The name of the ewald table got truncated.\nAborting.\n");
-				abort();
-			}
 			printf("Saving the radial BH force correction table into %s\n\n", RADIAL_BH_FORCE_CORRECTION_PATH);
-			save_function_to_ascii_table(RADIAL_BH_FORCE_CORRECTION_PATH, 0.5*Rsim/(REAL)RADIAL_BH_FORCE_TABLE_SIZE, Rsim, Rsim/(REAL)RADIAL_BH_FORCE_TABLE_SIZE, RADIAL_BH_FORCE_TABLE, RADIAL_BH_FORCE_TABLE_SIZE, RADIAL_BH_FORCE_CORRECTION_HEADER);
+			if(!save_radial_bh_table(RADIAL_BH_FORCE_CORRECTION_PATH, N))
+			{
+				fprintf(stderr, "Error: failed to save radial BH force correction table %s.\n",
+				        RADIAL_BH_FORCE_CORRECTION_PATH);
+				MPI_Abort(MPI_COMM_WORLD, 1);
+			}
 			fflush(stdout);
 		}
-		#ifdef SINGLE_PRECISION
-		MPI_Bcast(RADIAL_BH_FORCE_TABLE, RADIAL_BH_FORCE_TABLE_SIZE, MPI_FLOAT, 0, MPI_COMM_WORLD);
-		#else
-		MPI_Bcast(RADIAL_BH_FORCE_TABLE, RADIAL_BH_FORCE_TABLE_SIZE, MPI_DOUBLE, 0, MPI_COMM_WORLD);
-		#endif
-		if(rank == 0)
-		{
-			printf("Radial BH force correction table calculated.\n");
-		}
-		N_radial_bh_force_correction = N; //Number of particles used in the radial BH force correction
-		USE_RADIAL_BH_CORRECTION = true; //The radial BH force table iteration is done
+		N_radial_bh_force_correction = N;
 		if(rank != 0)
 		{
-			//freeing the memory used for the BH force table iteration
-			//free(F);
 			free(x);
 			free(M);
 			free(SOFT_LENGTH);
 		}
+		else
+		{
+			free(x); free(v); free(F); free(M); free(SOFT_LENGTH);
+			Allocate_memory = true;
+		}
+		}
+		#ifdef RANDOMIZE_BH
+		else
+		{
+			// Preserve the random sequence that table-generation iterations consume.
+			#ifdef PERIODIC_Z
+			const int draws_per_iteration = 4;
+			#else
+			const int draws_per_iteration = 6;
+			#endif
+			for(int iteration = 0; iteration < RADIAL_BH_FORCE_TABLE_ITERATION; ++iteration)
+				for(int draw = 0; draw < draws_per_iteration; ++draw) rand();
+		}
+		#endif
+		#ifdef USE_SINGLE_PRECISION
+		MPI_Bcast(RADIAL_BH_FORCE_TABLE, RADIAL_BH_FORCE_TABLE_SIZE, MPI_FLOAT, 0, MPI_COMM_WORLD);
+		#else
+		MPI_Bcast(RADIAL_BH_FORCE_TABLE, RADIAL_BH_FORCE_TABLE_SIZE, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+		#endif
+		if(rank == 0 && !radial_bh_cache_loaded)
+		{
+			printf("Radial BH force correction table calculated.\n");
+		}
+		USE_RADIAL_BH_CORRECTION = true; //The radial BH force table iteration is done
+		#if defined(PERIODIC_Z) && defined(PERIODIC_Z_NOLOOKUP)
+		if(radial_bh_cache_loaded)
+		{
+			ewald_max = IS_PERIODIC+1;
+			ewald_cut = ((REAL)ewald_max)-0.4;
+		}
+		#endif
 	}
 	#endif
 	if(rank == 0)
 	{
 		// Loading the initial conditions
+		#if defined(USE_BH) && !defined(PERIODIC) && !defined(POINCARE_DODECAHEDRAL)
+		if(!radial_bh_ic_loaded && load_IC(IC_FILE, IC_FORMAT) != 0)
+		#else
 		if(load_IC(IC_FILE, IC_FORMAT) != 0)
+		#endif
 		{
 			fprintf(stderr, "Error: failed to load the initial conditions from %s file.\nExiting.\n", IC_FILE);
 			return (-1);
 		}
-		#ifdef USE_BH
+		#if defined(USE_BH) && !defined(PERIODIC) && !defined(POINCARE_DODECAHEDRAL)
 		if(RADIAL_BH_FORCE_CORRECTION == 1)
 		{
 			if (N!=N_radial_bh_force_correction)
@@ -1308,7 +1578,7 @@ int main(int argc, char *argv[])
 			#endif
 		}
 		//Converting units, if needed
-		if(H0_INDEPENDENT_UNITS != 0 && COSMOLOGY == 1)
+		if(H0_INDEPENDENT_UNITS != 0 && COSMOLOGY == 1 && IC_FORMAT != 1)
 		{
 			if(H0==0.0)
 			{
@@ -1325,6 +1595,16 @@ int main(int argc, char *argv[])
 				M[i] /= H0_dimless; //converting masses
 			}
 		}
+		#ifdef PERIODIC
+		if(IC_FORMAT == 1 && COSMOLOGY == 1 && COMOVING_INTEGRATION == 1)
+		{
+			const double critical_density = 3.0*H0*H0/(8.0*pi);
+			const REAL particle_mass = Omega_m*critical_density*pow(L, 3.0)/((REAL) N);
+			printf("Every particle has the same mass in periodic cosmological simulations, if the input is in GADGET format.\nM=%.10f*10e+11M_sol\n", particle_mass);
+			for(i=0; i<N; i++)
+				M[i] = particle_mass;
+		}
+		#endif
 		//Rescaling speeds. We are using the same convention that the Gadget uses: http://wwwmpa.mpa-garching.mpg.de/gadget/gadget-list/0113.html
 		if(COSMOLOGY == 1 && COMOVING_INTEGRATION == 1)
 		{
@@ -1344,6 +1624,11 @@ int main(int argc, char *argv[])
 				v[3*i+2] = v[3*i+2]/UNIT_V;
 			}
 		}
+		else if(RESTART == 1 && COSMOLOGY == 0)
+		{
+			for(i=0;i<3*N;i++)
+				v[i] /= UNIT_V;
+		}
 		//Calculating the particle ranges for each MPI thread, and the number of particles in each thread 
 		//Initially, the particles are distributed evenly among the threads, but this will be re-distributed later based on the workload balance of the threads
 		N_mpi_thread = (N/numtasks) + (N%numtasks);
@@ -1359,18 +1644,6 @@ int main(int argc, char *argv[])
 			mpi_particle_range[i][2] = N/numtasks;
 		}
 	}
-	#ifdef USE_CUDA
-	if(argc == 3)
-	{
-		n_GPU = atoi( argv[2] );
-		if(rank == 0)
-			printf("Using %i cuda capable GPU per MPI task.\n\n", n_GPU);
-	}
-	else
-	{
-		n_GPU = 1;
-	}
-	#endif
 	//Bcasting the number of particles
 	MPI_Bcast(&N,1,MPI_INT,0,MPI_COMM_WORLD);
 	//Bcasting the particle ranges
@@ -1403,14 +1676,28 @@ int main(int argc, char *argv[])
 			fprintf(stderr, "MPI task %i: failed to allocate memory for SOFT_LENGTH.\n", rank);
 			exit(-2);
 		}
+		#ifdef POINCARE_DODECAHEDRAL
+		//Allocating memory for the 4D quaternion positions
+		if(!(PDS_Q = (REAL*)malloc(4*N*sizeof(REAL))))
+		{
+			fprintf(stderr, "MPI task %i: failed to allocate memory for PDS_Q.\n", rank);
+			exit(-2);
+		}
+		#endif
 	}
 	//Bcasting the ICs to the rank!=0 threads
 #ifdef USE_SINGLE_PRECISION
 	MPI_Bcast(x,3*N,MPI_FLOAT,0,MPI_COMM_WORLD);
   	MPI_Bcast(M,N,MPI_FLOAT,0,MPI_COMM_WORLD);
+	#ifdef POINCARE_DODECAHEDRAL
+	MPI_Bcast(PDS_Q,4*N,MPI_FLOAT,0,MPI_COMM_WORLD);
+	#endif
 #else
 	MPI_Bcast(x,3*N,MPI_DOUBLE,0,MPI_COMM_WORLD);
 	MPI_Bcast(M,N,MPI_DOUBLE,0,MPI_COMM_WORLD);
+	#ifdef POINCARE_DODECAHEDRAL
+	MPI_Bcast(PDS_Q,4*N,MPI_DOUBLE,0,MPI_COMM_WORLD);
+	#endif
 #endif
 #ifdef GLASS_MAKING
 	//setting all velocities to zero
@@ -1487,23 +1774,7 @@ int main(int argc, char *argv[])
 			// in spherically symmetric (R^3) simulations, the radial force is proportional to the mass in a unit sphere
 			mass_in_unit_sphere = (REAL) (4.0*pi*rho_crit*Omega_m/3.0);
 		#endif
-		M_tmp = Omega_m*rho_crit*pow(L, 3.0)/((REAL) N); //Assuming DM only case
 		#if defined(PERIODIC) || defined(PERIODIC_Z)
-			if(IC_FORMAT == 1)
-			{
-				#if defined(PERIODIC)
-				M_tmp = Omega_m*rho_crit*pow(L, 3.0)/((REAL) N); //Assuming DM only case
-				if(rank == 0)
-				{
-					printf("Every particle has the same mass in periodic cosmological simulations, if the input is in GADGET format.\nM=%.10f*10e+11M_sol\n", M_tmp);
-				}
-				//Every particle has the same mass in periodic cosmological simulations, if the IC is in GADGET format
-				for(i=0; i<N; i++)
-				{
-					M[i] = M_tmp;
-				}
-				#endif
-			}
 			//Calculating the total mean desity of the simulation volume
 			//in here we sum the total particle mass with Kahan summation
 			REAL rho_mean_full_box = 0.0;
@@ -1537,19 +1808,30 @@ int main(int argc, char *argv[])
 				#endif
 			}
 		#else
-			//Non-periodic cosmological simulations 
+			//Non-periodic cosmological simulations
 			REAL rho_mean_full_sphere;
 
 			rho_mean_full_sphere = kahan_sum(M, N);
+			#ifdef POINCARE_DODECAHEDRAL
+			//In PDS the simulation volume is the fundamental domain of S^3/I*:
+			//V = Vol(S^3)/|I*| = 2*pi^2*R^3/120 = pi^2*R^3/60
+			rho_mean_full_sphere /= (REAL)(pi*pi*pow((double)PDS_R_CURV, 3.0)/60.0);
+			#else
 			rho_mean_full_sphere /= (4.0/3.0*pi*pow(Rsim, 3.0)); //dividing the total mass by the simulation volume
+			#endif
 			if(fabs(rho_mean_full_sphere/(rho_crit*Omega_m) - 1) > 1e-5)
 			{
 				#if COSMOPARAM>=0 || !defined(COSMOPARAM)
 				if(fabs(rho_mean_full_sphere/(rho_crit*Omega_m) - 1) > 1e-2)
 				{
-					if(rank == 0)
-						fprintf(stderr, "Error: The particle masses are inconsistent with the cosmological parameters:\nrho_part/rho_cosm = %.6f\nExiting.\n", rho_mean_full_sphere/(rho_crit*Omega_m));
+					#ifdef POINCARE_DODECAHEDRAL
+					//PDS topology is EXPERIMENTAL: do not abort, so deliberately
+					//non-cosmological particle loads (validation test runs) remain possible.
+					printf("Warning: The particle masses are inconsistent with the cosmological parameters:\nrho_part/rho_cosm = %.6f\nContinuing without rescaling (EXPERIMENTAL PDS topology).\nMake sure the particle masses in the IC are intentional!\n\n", rho_mean_full_sphere/(rho_crit*Omega_m));
+					#else
+					fprintf(stderr, "Error: The particle masses are inconsistent with the cosmological parameters:\nrho_part/rho_cosm = %.6f\nExiting.\n", rho_mean_full_sphere/(rho_crit*Omega_m));
 					return (-1);
+					#endif
 				}
 				else
 				{
@@ -1655,8 +1937,14 @@ int main(int argc, char *argv[])
 		{
 			printf("a_start=%.9f\tz=%.9f\n", a, 1/a-1);
 		}
-		T = friedmann_solver_start(1,0,h_min*0.05,a_start);
-		if(HAVE_OUT_LIST == 0)
+		T = RESTART == 1 && restart_has_time ? restart_time :
+		    friedmann_solver_start(1,0,h_min*0.05,a_start);
+		if(RESTART == 1)
+		{
+			if(select_restart_output_time(T, a, &out_z_index, &t_next, &Delta_T_out) != 0)
+				MPI_Abort(MPI_COMM_WORLD, 1);
+		}
+		else if(HAVE_OUT_LIST == 0)
 		{
 			if(OUTPUT_TIME_VARIABLE==0)
 			{
@@ -1681,6 +1969,10 @@ int main(int argc, char *argv[])
 				else
 				{
 					t_next = FIRST_T_OUT - Delta_T_out;
+					if(t_next < 1.0/a_max-1.0)
+					{
+						t_next = 1.0/a_max-1.0;
+					}
 				}
 			}
 		}
@@ -1738,7 +2030,7 @@ int main(int argc, char *argv[])
 		if(COMOVING_INTEGRATION == 0)
 		{
 			Hubble_param = 0;
-			a_tmp = 0;
+			a_tmp = RESTART == 1 ? T : 0;
 			a_max = a_max/UNIT_T;
 			a = 1;
 			printf("Initial time:\tt_start = %.10f Gy\nMaximal time:\tt_max   = %.8f Gy\n\n", T*UNIT_T, a_max*UNIT_T);
@@ -1748,11 +2040,16 @@ int main(int argc, char *argv[])
 	{
 		a = 1;
 		Hubble_param = 0;
-		T = 0.0; //If we do not running cosmological simulations, the initial time will be 0.
+		T = RESTART == 1 ? restart_time : 0.0;
 		printf("t_start = %f\tt_max = %f\n", T, a_max);
-		a_tmp = 0;
+		a_tmp = RESTART == 1 ? T : 0;
 		Delta_T_out = H_OUT;
-		if(HAVE_OUT_LIST==0)
+		if(RESTART == 1)
+		{
+			if(select_restart_output_time(T, a, &out_z_index, &t_next, &Delta_T_out) != 0)
+				MPI_Abort(MPI_COMM_WORLD, 1);
+		}
+		else if(HAVE_OUT_LIST==0)
 		{
 			t_next = T+Delta_T_out;
 		}
@@ -1772,13 +2069,34 @@ int main(int argc, char *argv[])
 		}
 	}
 	}
+	if(rank == 0 && RESTART == 1 && REDSHIFT_CONE == 1 && restore_restart_cone() != 0)
+		MPI_Abort(MPI_COMM_WORLD, 1);
 	//Bcasting the initial time and other variables
 	MPI_Bcast(&t_next,1,MPI_DOUBLE,0,MPI_COMM_WORLD);
 	MPI_Bcast(&T,1,MPI_DOUBLE,0,MPI_COMM_WORLD);
+	if(RESTART == 1)
+	{
+		MPI_Bcast(&a_max,1,MPI_DOUBLE,0,MPI_COMM_WORLD);
+		MPI_Bcast(&a_tmp,1,MPI_DOUBLE,0,MPI_COMM_WORLD);
+	}
 	double SIM_omp_start_time;
 	//Timing
 	SIM_omp_start_time = omp_get_wtime();
 	//Timing
+	#ifdef POINCARE_DODECAHEDRAL
+	// Wrap the IC into the fundamental domain BEFORE the initial force
+	// calculation, so the first forces are computed on wrapped positions,
+	// and broadcast the wrapped coordinates to all MPI ranks.
+	if(rank == 0)
+		pds_wrap_ic();
+	#ifdef USE_SINGLE_PRECISION
+	MPI_Bcast(x,    3*N, MPI_FLOAT,  0, MPI_COMM_WORLD);
+	MPI_Bcast(PDS_Q,4*N, MPI_FLOAT,  0, MPI_COMM_WORLD);
+	#else
+	MPI_Bcast(x,    3*N, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+	MPI_Bcast(PDS_Q,4*N, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+	#endif
+	#endif
 	if(rank == 0)
 		printf("Initial force calculation...\n");
 
@@ -1789,6 +2107,8 @@ int main(int argc, char *argv[])
 		forces_periodic(x, F, ID_MPI_min, ID_MPI_max);
 	#elif defined(PERIODIC_Z)
 		forces_periodic_z(x, F, ID_MPI_min, ID_MPI_max);
+	#elif defined(POINCARE_DODECAHEDRAL)
+		forces_pds(PDS_Q, F, ID_MPI_min, ID_MPI_max);
 	#else
 		forces(x, F, ID_MPI_min, ID_MPI_max);
 	#endif
@@ -1849,9 +2169,6 @@ int main(int argc, char *argv[])
 			{
 				MPI_Recv(&force_calc_time, 1, MPI_DOUBLE, i, i, MPI_COMM_WORLD, &Stat);
 				mpi_time_array[i] = force_calc_time;
-				//storing the longest time spent in the force_calc_time variable, to calculate the workload-balance later
-				if(i==1 || force_calc_time > force_calc_time)
-					force_calc_time = force_calc_time;
 			}
 			//Adding the time spent in the force calculation to the mpi_time_array, to calculate the total time spent in the force calculation later
 			force_calc_time = 0.0;
@@ -1878,7 +2195,7 @@ int main(int argc, char *argv[])
 	//Force vectors are collected. If SAVE_ACCELERATIONS is defined, we save the the IC with the calculated forces as a HDF5 snapshot. This can be used to compare the forces with other codes.
 	#ifdef SAVE_ACCELERATIONS
 	#ifdef HAVE_HDF5
-	if(rank == 0)
+	if(rank == 0 && RESTART == 0)
 	{
 		printf("Saving the initial conditions with the calculated forces as a HDF5 snapshot for acceleration comparison...\n");
 		write_hdf5_snapshot(x, v, M, true, F, true);
@@ -1918,14 +2235,22 @@ int main(int argc, char *argv[])
 		}
 	}
 	MPI_Bcast(&h,1,MPI_DOUBLE,0,MPI_COMM_WORLD);
+	// (PDS IC wrapping and the broadcast of the wrapped coordinates happen
+	//  BEFORE the initial force calculation above, in pds_wrap_ic().)
 	if(rank == 0)
 		printf("The simulation is starting...\n");
 	REAL T_prev,Hubble_param_prev;
 	T_prev = T;
 	Hubble_param_prev = Hubble_param;
 	//Main loop
-	for(t=0; a_tmp<a_max; t++)
+	for(; a_tmp<a_max; t++)
 	{
+		if(t == INT_MAX)
+		{
+			if(rank == 0)
+				fprintf(stderr, "Error: timestep number exceeds the supported range.\n");
+			MPI_Abort(MPI_COMM_WORLD, 1);
+		}
 		if(rank == 0)
 		{
 			printf("\n\n------------------------------------------------------------------------------------------------\n");
@@ -2002,6 +2327,10 @@ int main(int argc, char *argv[])
 							write_hdf5_snapshot(x, v, M, save_accelerations, F, false);
 						#endif
 						t_next-=Delta_T_out;
+						if(t_next < 1.0/a_max-1.0)
+						{
+							t_next = 1.0/a_max-1.0;
+						}
 						if(COSMOLOGY == 1)
 						{
 							printf("t = %f Gy\n\th=%f Gy\n", T*UNIT_T, h*UNIT_T);
@@ -2028,7 +2357,10 @@ int main(int argc, char *argv[])
 								write_hdf5_snapshot(x, v, M, save_accelerations, F, false);
 							#endif
 							out_z_index += delta_z_index;
-							t_next = out_list[out_z_index];
+							if(RESTART == 1 && out_z_index > out_list_size)
+								t_next = -HUGE_VAL;
+							else
+								t_next = out_list[out_z_index];
 						}
 						else
 						{
@@ -2058,7 +2390,13 @@ int main(int argc, char *argv[])
 							else
 							{
 								out_z_index += delta_z_index;
-								t_next = out_list[out_z_index];
+								if(RESTART == 1 && out_z_index >= out_list_size)
+								{
+									CONE_ALL = 1;
+									t_next = 0.0;
+								}
+								else
+									t_next = out_list[out_z_index];
 							}
 							if(MIN_REDSHIFT>t_next && CONE_ALL != 1)
 							{
@@ -2080,7 +2418,10 @@ int main(int argc, char *argv[])
 							write_hdf5_snapshot(x, v, M, save_accelerations, F, false);
 						#endif
 						out_z_index += delta_z_index;
-						t_next = out_list[out_z_index];
+						if(RESTART == 1 && out_z_index >= out_list_size)
+							t_next = HUGE_VAL;
+						else
+							t_next = out_list[out_z_index];
 						if(COSMOLOGY == 1)
 						{
 							printf("t = %f Gy\n\th=%f Gy\n", T*UNIT_T, h*UNIT_T);
@@ -2113,6 +2454,7 @@ int main(int argc, char *argv[])
 		{
 			if(rank == 0)
 				printf("\nFatal error has been detected in the force calculation.\n Exiting...\n");
+			++t;
 			break;
 		}
 		if( TIME_LIMIT_IN_MINS != 0 && (omp_get_wtime()-SIM_omp_start_time)/60.0 >= TIME_LIMIT_IN_MINS)
@@ -2129,6 +2471,7 @@ int main(int argc, char *argv[])
 				#endif
 				printf("...done.\n");
 			}
+			++t;
 			break;
 		}
 		MPI_Bcast(&a_tmp,1,MPI_DOUBLE,0,MPI_COMM_WORLD);

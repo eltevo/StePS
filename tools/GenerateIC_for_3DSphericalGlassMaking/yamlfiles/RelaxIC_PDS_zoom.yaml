@@ -1,0 +1,34 @@
+# Run from tools/GenerateIC_for_3DSphericalGlassMaking after generating the input.
+input:
+  snapshot: "./GlassIC_PDS_zoom.hdf5"
+  generator_parameters: "yamlfiles/GlassIC_PDS_zoom.yaml"
+output:
+  snapshot: "./GlassIC_PDS_zoom_relaxed.hdf5"
+geometry:
+  type: "PDS"
+compute:
+  device: "cpu"
+optimizer:
+  iterations: 100
+  # auto scales the PDS zoom FIRE timestep by the minimum particle spacing.
+  # Set to physical to use the unscaled timestep.
+  timestep_scale: auto
+neighbor_search:
+  skin: 0.1
+  max_pairs: 10000000
+  workers: 4
+radial_profile:
+  # auto fixes initial zoom radii while allowing tangential relaxation.
+  # This is experimental and suppresses radial relaxation within the zoom.
+  # Alternatives: shell (may cause boundary pileup) or none.
+  constraint: auto
+  minimum_particles_per_bin: 200
+checkpoint:
+  enabled: true
+  interval_iterations: 10
+  path: "./GlassIC_PDS_zoom_relax_checkpoint.hdf5"
+# The current matching generator requests approximately 21 million particles;
+# relaxation is not validated at that size. Reduce the generator before testing.
+# Experimental GPU optimizer: set compute.device to gpu.
+# Preprocessing and final diagnostics still run on the CPU.
+# Use a fresh checkpoint after updating the relaxation code.

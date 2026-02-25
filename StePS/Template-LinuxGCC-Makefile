@@ -5,7 +5,7 @@
 #		Jet Propulsion Laboratory, California Institute of Technology | Pasadena, CA, USA
 # 		Department of Physics of Complex Systems, Eotvos Lorand University | Budapest, Hungary
 # 		Department of Physics & Astronomy, Johns Hopkins University | Baltimore, MD, USA
-VERSION='"v2.0.1.2"'
+VERSION='"v3.0.0.0"'
 #    This program is free software; you can redistribute it and/or modify
 #    it under the terms of the GNU General Public License as published by
 #    the Free Software Foundation; either version 2 of the License, or
@@ -23,7 +23,7 @@ USING_CUDA = NO
 #OPT += -DUSE_SINGLE_PRECISION
 
 #------------------------------- Options for the force calculation method (if everthing is commented out, direct summation is used)
-#OPT += -DUSE_BH=0.25 # Use the Barnes-Hut (OctTree) method for force calculation with an opening angle of 0.25. (Recommended value is 0.25)
+#OPT += -DUSE_BH=0.25 # Use the Barnes-Hut (OctTree) method on CPUs or CUDA GPUs with this opening angle.
 #OPT += -DRANDOMIZE_BH=123456 # Randomize the BH tree to avoid artifacts. Only works with the BH method, and it is highly recommended to use it.
 #OPT += -DSAVE_ACCELERATIONS # Save the accelerations to snapshots. This is useful for testing force calculation accuracy. Only works with HDF5 output.
 #OPT += -DGRAVITYSOFTENINGC2 # Use C2-Wendland softening (Wendland, 1995). This is a faster, but not as widely used softening kernel. If not defined, the standard cubic-spline softening is used.
@@ -33,7 +33,9 @@ USING_CUDA = NO
 #OPT += -DPERIODIC_Z # Periodic boundary conditions in the z-direction only (S^1 x R^2 topological manifold)
 #OPT += -DPERIODIC_Z_RSPACELOOKUP # Using direct real-space summation with large cutoff (N>10^3) to generate the periodic lookup table. Otherwise, Tornberg (2015) Ewald summation method will be used for lookup table calculation (only for cylindrical periodic BCs).
 #OPT += -DPERIODIC_Z_NOLOOKUP # Enable direct periodic real-space summation without using a lookup table (only for cylindrical periodic BCs), otherwise lookup table method is used.
-EWALD_INTERPOLATION_ORDER = 2# Interpolation order for the Ewald force correction table (0: NGP, 2: CIC, 4: TSC). Higher order = more accurate but slower. Default: 2 (CIC) for speed; for best accuracy use 4 (TSC).
+#OPT += -DPOINCARE_DODECAHEDRAL # Poincare Dodecahedral Space topology (S^3/I* where I* is the binary icosahedral group). Particles are stored as unit quaternions. Requires pds_group.h. EXPERIMENTAL.
+#OPT += -DPDS_INTRINSIC # Use intrinsic quaternion operations during the KDK integration for Poincare Dodecahedral Space topology. Particles are stored as unit quaternions. Requires pds_group.h. EXPERIMENTAL.
+EWALD_INTERPOLATION_ORDER=2# Interpolation order for the Ewald force correction table (0: NGP, 2: CIC, 4: TSC). Higher order = more accurate but slower. Recommended: 4 (TSC)
 
 #------------------------------- Option for enabling HDF5 I/O
 OPT += -DHAVE_HDF5
@@ -105,11 +107,11 @@ $(info ----------------------------------------)
 $(info )
 
 #------------------------------- Ewald interpolation order setting
-ifeq ($(EWALD_INTERPOLATION_ORDER),0)
+ifeq ($(strip $(EWALD_INTERPOLATION_ORDER)),0)
 OPT += -DEWALD_INTERPOLATION_ORDER=0
-else ifeq ($(EWALD_INTERPOLATION_ORDER),2)
+else ifeq ($(strip $(EWALD_INTERPOLATION_ORDER)),2)
 OPT += -DEWALD_INTERPOLATION_ORDER=2
-else ifeq ($(EWALD_INTERPOLATION_ORDER),4)
+else ifeq ($(strip $(EWALD_INTERPOLATION_ORDER)),4)
 OPT += -DEWALD_INTERPOLATION_ORDER=4
 else
 $(info Warning: Unsupported EWALD_INTERPOLATION_ORDER value ($(EWALD_INTERPOLATION_ORDER)). Supported values are 0, 2, and 4. Setting to default value of 4. (TSC))
@@ -138,6 +140,8 @@ PROG = $(BUILD_DIR)/StePS_CUDA
 $(PROG): $(OBJ)
 	$(MAKE_BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $(NVCCLDFLAGS) $(CUDA_INC) $(LDFLAGS) $(CPPFLAGS) -o $(PROG) $(OBJ) $(HDF5_LIBS) $(MPI_LIBS) $(LDLIBS)
+
+$(BUILD_DIR)/forces_cuda.o: $(SRC_DIR)/ewald_space.cc
 
 $(BUILD_DIR)/%.o: $(SRC_DIR)/%.cc $(DEPS)
 	$(MAKE_BUILD_DIR)

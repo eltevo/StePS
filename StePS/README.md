@@ -2,7 +2,7 @@
 
 **STEreographically Projected cosmological Simulations**
 
-StePS is a C++ cosmological N-body code for dark-matter-only simulations in $\mathbb{R}^3$, $S^1 \times \mathbb{R}^2$, and $\mathbb{T}^3$ topological manifolds. It supports direct summation on CPUs and NVIDIA GPUs, and a CPU Barnes-Hut octree solver for larger particle counts.
+StePS is a C++ cosmological N-body code for dark-matter-only simulations in $\mathbb{R}^3$, $S^1 \times \mathbb{R}^2$, $\mathbb{T}^3$, and Poincare dodecahedral space ($S^3/I^*$). It supports direct summation and Barnes-Hut octree solvers on CPUs and NVIDIA GPUs.
 
 ## Authors and Contributors
 
@@ -27,7 +27,7 @@ Institute for Particle and Nuclear Physics, HUN-REN Wigner Research Centre for P
 - Optimized to run dark matter only N-body simulations in ΛCDM, wCDM or CPL (w0waCDM) cosmologies.
 - Running simulations with other expansion rates are possible by using external tabulated expansion histories.
 - Able to run standard periodic ($\mathbb{T}^3$), cylindrical ($S^1 \times \mathbb{R}^2$), and non-periodic spherical ($\mathbb{R}^3$) cosmological simulations.
-- Direct [CPU & GPU], Octree (a.k.a. Barnes-Hut)[CPU only], and randomized Octree [CPU only] force calculation.
+- Direct, Octree (a.k.a. Barnes-Hut), and randomized Octree force calculation on CPU and GPU.
 - Can be used to make periodic, quasi-periodic, cylindrical or spherical glass.
 - Available for GNU/Linux and Darwin (macOS).
 - Written in C++ with MPI, OpenMP and CUDA parallelization.
@@ -72,7 +72,7 @@ Optional:
 - HDF5 for HDF5 input/output. The templates enable it by default with `-DHAVE_HDF5`.
 - NVIDIA CUDA Toolkit for GPU acceleration. CUDA builds are supported on GNU/Linux only.
 
-CUDA and Barnes-Hut are currently separate build modes: a CUDA executable cannot also use `-DUSE_BH`.
+Combine `USING_CUDA = YES` with `-DUSE_BH` to use the GPU Barnes-Hut solver.
 
 ## Installation
 
@@ -224,10 +224,12 @@ StePS uses compile-time options to produce an executable optimized for one simul
 | Option | Description |
 | --- | --- |
 | No force-solver flag | Direct summation. |
-| `OPT += -DUSE_BH=0.25` | CPU Barnes-Hut octree solver with opening angle `theta = 0.25`. |
+| `OPT += -DUSE_BH=0.25` | CPU or CUDA Barnes-Hut octree solver with opening angle `theta = 0.25`. |
 | `OPT += -DRANDOMIZE_BH=123456` | Randomizes Barnes-Hut domains using the given seed. Recommended with Barnes-Hut. |
 
-Barnes-Hut is CPU-only. Do not combine `USING_CUDA = YES` with `-DUSE_BH`.
+The CUDA solver builds the tree on the host and traverses it on the GPUs.
+To compare it with the CPU solver on a CUDA-capable machine, run
+`CUDA_PATH=/path/to/cuda sh tests/run_cuda_bh_compare.sh` from the `StePS` directory.
 
 ### Force Softening
 | Option | Description |
@@ -241,14 +243,15 @@ Barnes-Hut is CPU-only. Do not combine `USING_CUDA = YES` with `-DUSE_BH`.
 | --- | --- |
 | No boundary flag | Non-periodic `R^3` topology. |
 | `OPT += -DPERIODIC` | Fully periodic `T^3` topology. |
+| `OPT += -DPOINCARE_DODECAHEDRAL` | Poincare Dodecahedral Space topology (`S^3/I*` where I* is the binary icosahedral group). |
 | `OPT += -DPERIODIC_Z` | Cylindrical `S^1 x R^2` topology with periodic `z`. |
 | `OPT += -DPERIODIC_Z_RSPACELOOKUP` | Builds the cylindrical lookup table by direct real-space summation. Requires `-DPERIODIC_Z`. |
 | `OPT += -DPERIODIC_Z_NOLOOKUP` | Uses direct real-space summation of periodic images for every cylindrical interaction. Requires `-DPERIODIC_Z`. |
 | `EWALD_INTERPOLATION_ORDER = 0` | NGP interpolation for Ewald lookup tables. |
-| `EWALD_INTERPOLATION_ORDER = 2` | CIC interpolation. Current template default. |
-| `EWALD_INTERPOLATION_ORDER = 4` | TSC interpolation. More accurate, usually slower. |
+| `EWALD_INTERPOLATION_ORDER = 2` | CIC interpolation for Ewald lookup tables. |
+| `EWALD_INTERPOLATION_ORDER = 4` | TSC interpolation for Ewald lookup tables. |
 
-Use only one of `-DPERIODIC` and `-DPERIODIC_Z`.
+Use only one of `-DPERIODIC`, `-DPOINCARE_DODECAHEDRAL`,  and `-DPERIODIC_Z`.
 
 The compile-time boundary flag and the parameter-file `IS_PERIODIC` setting must match. If they contradict each other, StePS exits with an error.
 
@@ -391,8 +394,9 @@ Parameter files are plain text files with one keyword and one value per line. Li
 | `COSMOLOGY` | `1` for cosmological simulations, `0` for traditional N-body simulations. |
 | `IS_PERIODIC` | Boundary behavior. `0` = open boundaries, `1` = nearest images, `2` or larger = Ewald/high-precision periodic forces where supported. |
 | `COMOVING_INTEGRATION` | `1` for comoving integration, `0` for physical-coordinate integration. |
-| `L_BOX` | Periodic box length or characteristic source-box size. |
+| `L_BOX` | Periodic box length in `T^3` or periodic height in `S^1 x R^2`. |
 | `R_SIM` | Simulation radius for `R^3` or cylindrical `S^1 x R^2` runs. |
+| `PDS_R_CURV` | Positive curvature radius of S^3 for Poincare dodecahedral space. |
 | `IC_FILE` | initial condition file path. Relative paths are resolved from the run directory. |
 | `IC_FORMAT` | `0` = ASCII, `1` = Gadget2 binary, `2` = Gadget-HDF5/HDF5. |
 | `OUT_DIR` | Output directory. It must exist before startup. |
@@ -408,8 +412,41 @@ Parameter files are plain text files with one keyword and one value per line. Li
 | `FIRST_T_OUT` | First output time or redshift, depending on `OUTPUT_TIME_VARIABLE`. |
 | `H_OUT` | Output spacing in time or redshift, depending on `OUTPUT_TIME_VARIABLE`. |
 | `SNAPSHOT_START_NUMBER` | Initial snapshot number for restart or continuation workflows. |
+| `RESTART` | `0` (default) starts normally; `1` resumes from the latest snapshot in `OUT_DIR`. Other values are errors. |
 | `H_INDEPENDENT_UNITS` | `0` = Mpc/Msol-style units, `1` = Mpc/h and Msol/h-style units. |
 | `TIME_LIMIT_IN_MIN` | Wall-clock time limit in minutes. `0` or omitted disables the limit. |
+
+### Geometry and length units
+
+| Topology | Geometry parameters used |
+| --- | --- |
+| `R^3` | `R_SIM` sets the simulation radius used for density and radial corrections. |
+| `T^3` | `L_BOX` sets the periodic box length. |
+| `S^1 x R^2` | `L_BOX` sets the periodic height and `R_SIM` the cylindrical radius. |
+| PDS (`S^3/I*`) | `PDS_R_CURV` sets the curvature radius. `L_BOX` and `R_SIM` do not set the PDS geometry or Barnes-Hut tree size; they can still appear in output metadata. |
+
+For cosmological runs, `H_INDEPENDENT_UNITS 1` specifies `L_BOX`, `R_SIM`,
+`PDS_R_CURV`, particle positions, softening and redshift-cone radial limits in
+Mpc/h, and particle masses in 10^11 Msol/h. StePS converts them to internal
+Mpc and 10^11 Msol using `h = HubbleConstant / 100`. Snapshot and cone lengths
+and masses are written in the corresponding input units; velocities remain in
+km/s. Forces, including HDF5 `Accelerations` and radial BH correction values,
+are always saved in internal units. With
+`H_INDEPENDENT_UNITS 0`, lengths and masses use Mpc and 10^11 Msol. For PDS parameter files previously
+run with Hubble-independent units, multiply an old Mpc `PDS_R_CURV` value by
+`h` to preserve the same physical curvature radius. Likewise, old `R_SIM`
+values given in Mpc must be multiplied by `h`. The T^3 Ewald HDF5 lookup table
+is an internal computational cache and always uses internal Mpc.
+Gadget binary ICs use Mpc/h positions and 10^10 Msol/h masses. Their header's
+`HubbleParam` is used to convert these to internal units regardless of
+`H_INDEPENDENT_UNITS`. In T^3 cosmological runs, equal particle masses are
+instead determined from the cosmological density and box volume.
+
+The internal force array `F` has units 10^11 Msol/Mpc² and excludes the
+gravitational constant. Multiplication by G gives an acceleration unit of
+Mpc/(47.14829951063323 Gyr)^2, approximately 1.394 × 10^-14 m/s^2. HDF5
+`Accelerations` stores `F`, not the complete acceleration including the
+cosmological scale-factor and Hubble-drag terms.
 
 ### Cylindrical Force Table Parameters
 
@@ -426,10 +463,15 @@ These parameters are used only when the executable is built with `-DUSE_BH`:
 
 | Parameter | Meaning |
 | --- | --- |
-| `RADIAL_BH_FORCE_CORRECTION` | `0` disables radial correction, `1` enables it for non-periodic and cylindrical runs. |
+| `RADIAL_BH_FORCE_CORRECTION` | `0` disables radial correction, `1` enables it for Non-periodic (`R^3`) and cylindrical (`S^1 x R^2`) runs. Ignored for fully periodic `T^3` and Poincare Dodecahedral Space manifolds. |
 | `GLASS_FILE_FOR_BH_FORCE_CORRECTION` | Glass file used to estimate the correction. Use `None` to use the IC file. |
 | `RADIAL_BH_FORCE_TABLE_SIZE` | Lookup-table size for radial BH force correction. |
 | `RADIAL_BH_FORCE_TABLE_ITERATION` | Iteration count for randomized BH correction table calculation. |
+
+When radial correction is enabled, StePS saves `radial_bh_force_table.dat` in
+the output directory and reuses it on restart if its metadata  match the current
+run. Incompatible, malformed and older tables without metadata are regenerated
+and overwritten.
 
 ### Alternative Cosmology Parameters
 
@@ -456,12 +498,44 @@ z*.dat, t*.dat:
 x[Mpc]  y[Mpc]  z[Mpc]  v_x[km/s]  v_y[km/s]  v_z[km/s]  M[1e11 M_sol]
 ```
 
+ASCII snapshots start with a `# StePS snapshot:` metadata line containing the
+internal time, scale factor, cone particle count, and particle count. StePS can
+read these snapshots as initial conditions; external readers must skip the
+comment line.
+
+### Restarting
+
+Set `RESTART 1` and leave `OUT_DIR` and `OUTPUT_FORMAT` pointing to the existing
+run. StePS chooses the highest numbered HDF5 snapshot or the ASCII snapshot
+with the latest saved simulation time, and uses its state instead of `IC_FILE`,
+`IC_FORMAT`, `a_start`, and `SNAPSHOT_START_NUMBER`. HDF5 restart reads the
+scale factor or time from the snapshot header, keep the simulation's cosmology,
+integration mode, units, topology, and output schedule consistent with the
+ checkpoint. ASCII restart requires the metadata header described above. Existing
+snapshots are not overwritten. Increase `a_max` if the checkpoint has already
+reached the former end of the run.
+
+Timestep numbering resumes from the number of data rows through the first
+matching checkpoint in `Logfile.dat`. The logfile remains append-only, so
+repeated or branched histories can make that count differ from the original
+run's timestep. If the logfile is missing, invalid, or has no matching row,
+StePS warns and starts numbering at zero.
+
+For R^3 redshift-cone runs, the snapshot records the number of cone entries
+already written. Restart restores the saved particle IDs and removes later
+cone entries before continuing. HDF5 cone files record their valid entry count
+in `/Header/StePS_ValidCount`; the datasets remain allocated for all particles.
+
+Important note: Restart restores snapshot state, not the original adaptive timestep
+or random-number generator state, so it is not a bitwise continuation.
+
 Redshift-cone ASCII output:
 
 ```text
 redshift_cone.dat:
-x[Mpc]  y[Mpc]  z[Mpc]  v_x[km/s]  v_y[km/s]  v_z[km/s]  M[1e11 M_sol]  R[Mpc]  z
+x[Mpc]  y[Mpc]  z[Mpc]  v_x[km/s]  v_y[km/s]  v_z[km/s]  M[1e11 M_sol]  R[Mpc]  z  particle_ID
 ```
+Lengths and masses use Mpc/h and 10^11 Msol/h when `H_INDEPENDENT_UNITS` is 1.
 
 ### Log Files
 
@@ -506,7 +580,6 @@ Glass_logfile.dat:
 | `output directory does not exist` | Create the directory named by `OUT_DIR` before running. |
 | HDF5 output falls back or fails | Build with `OPT += -DHAVE_HDF5` and verify `HDF5_INC`/`HDF5_LIBS`. |
 | CUDA build cannot find `nvcc` | Set `CUDA_PATH` to the CUDA Toolkit installation. |
-| CUDA run exits with Barnes-Hut error | Rebuild without `-DUSE_BH`, or use the CPU executable. |
 | Boundary-condition startup error | Rebuild with the compile-time topology matching `IS_PERIODIC`. |
 | Hybrid MPI/OpenMP run is unexpectedly slow | Try `mpirun --bind-to none ...` and verify thread/process placement. |
 
