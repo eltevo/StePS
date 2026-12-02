@@ -1520,7 +1520,7 @@ struct PDSNodeDev {
     double mass;
     double soft;
     int    escape;
-    int    is_leaf;
+    int    is_leaf;  /* 0: internal, positive: particle index + 1, -1: grouped leaf */
 };
 
 struct PDSNodeGPU {
@@ -1529,7 +1529,7 @@ struct PDSNodeGPU {
     REAL soft;       /* mass-weighted softening length          */
     REAL nodesize;   /* cube side                               */
     int  escape;     /* index of next node after this subtree   */
-    int  is_leaf;    /* 1 if a single-particle leaf             */
+    int  is_leaf;    /* 0: internal, positive: particle index + 1, -1: grouped leaf */
 };
 
 /* ── Morton-code (Z-order) tree build ───────────────────────────────────────
@@ -1598,7 +1598,7 @@ static PDSAgg pds_morton_build(const PDSMortonKey* keys, int lo, int hi, int lev
     PDSNodeGPU g;
     g.com[0]=(REAL)(a.mx*inv); g.com[1]=(REAL)(a.my*inv); g.com[2]=(REAL)(a.mz*inv);
     g.mass=(REAL)a.m; g.soft=(REAL)(a.ms*inv); g.nodesize=(REAL)nodesize;
-    g.is_leaf = leaf?1:0;
+    g.is_leaf = leaf ? (hi-lo == 1 ? keys[lo].idx+1 : -1) : 0;
     g.escape  = (int)out.size();
     out[me] = g;
     return a;
@@ -1807,6 +1807,9 @@ __global__ void ForceKernel_pds_bh(
                 const PDSNodeDev nd = tree[idx];
                 bool open_it = false;
                 if(idx >= skipto) {
+                    if(nd.is_leaf > 0 && nd.is_leaf-1 == i && fabs(PDS_I_STAR_DEV[g][0]) > 1.0 - 1e-12) {
+                        skipto = nd.escape;
+                    } else {
                     double qg[4]; pds_quat_mult_dev(PDS_I_STAR_DEV[g], nd.qc, qg);
                     double d = pds_dot4_dev(qi, qg);
                     if(d >  1.0) d =  1.0;
@@ -1826,6 +1829,7 @@ __global__ void ForceKernel_pds_bh(
                     } else {
                         open_it = true;
                     }
+                    }
                 }
                 idx = __any_sync(0xffffffffu, open_it) ? (idx + 1) : nd.escape;
             }
@@ -1835,7 +1839,12 @@ __global__ void ForceKernel_pds_bh(
          * with the overall R absorbed into the kernel normalization and
          * x_i/R = q_{i+1}/(1+q0). */
         if(!valid) continue;
-#ifdef PDS_INTRINSIC
+#ifdef RANDOMIZE_BH
+        F[4*o] = (REAL)F0;
+        F[4*o+1] = (REAL)Fx;
+        F[4*o+2] = (REAL)Fy;
+        F[4*o+3] = (REAL)Fz;
+#elif defined(PDS_INTRINSIC)
         F[3*o]   = (REAL)Fx;                 /* raw tangent: see forces.cc */
         F[3*o+1] = (REAL)Fy;
         F[3*o+2] = (REAL)Fz;
@@ -1854,7 +1863,7 @@ __global__ void ForceKernel_pds_bh(
 #define PDS_MAXGPU 64
 static REAL*       g_dq[PDS_MAXGPU]    = {0};   /* device field quaternions (4N) */
 static REAL*       g_dsoft[PDS_MAXGPU] = {0};   /* device softening (N)          */
-static REAL*       g_dF[PDS_MAXGPU]    = {0};   /* device forces (3N)            */
+static REAL*       g_dF[PDS_MAXGPU]    = {0};   /* device forces (3N or 4N)      */
 /*  The device tree is built by streaming the host-layout nodes through a small
  *  staging buffer and converting them on the GPU, rather than mirroring the whole
  *  raw array in device memory.  At 1024^3 the full mirror would be ~50 GB per GPU
@@ -1870,7 +1879,9 @@ static size_t g_capN[PDS_MAXGPU]   = {0};       /* N for which dq/dsoft/dF sized
 static size_t g_capTree[PDS_MAXGPU]= {0};       /* node capacity of dtree         */
 static PDSNodeGPU* g_htree = NULL;              /* pinned host tree staging       */
 static size_t g_capHtree = 0;
+#ifndef RANDOMIZE_BH
 static void*  g_reg_q = NULL;                   /* pinned-registered host arrays  */
+#endif
 static void*  g_reg_soft = NULL;
 static int*   g_dperm[PDS_MAXGPU] = {0};        /* device Morton permutation      */
 static size_t g_capPerm[PDS_MAXGPU] = {0};
@@ -1880,17 +1891,36 @@ static size_t g_capHperm = 0;
 cudaError_t forces_pds_bh_cuda(REAL* pds_q, REAL* F, int n_GPU, int ID_min, int ID_max)
 {
     cudaError_t cudaStatus = cudaSuccess;
+    std::vector<cudaError_t> gpu_errors((size_t)n_GPU, cudaSuccess);
     int N_total = ID_max - ID_min + 1;
     double omp_start_time = omp_get_wtime();
 
     pds_init();
     double theta2 = (double)THETA * (double)THETA;
 
+#ifdef RANDOMIZE_BH
+    double rotation[4];
+    pds_random_rotation(rotation);
+    printf("MPI task %i: PDS octree random S^3 right-rotation quaternion (%.6g, %.6g, %.6g, %.6g).\n",
+           rank, rotation[0], rotation[1], rotation[2], rotation[3]);
+    std::vector<REAL> randomized_q(4*(size_t)N), randomized_x(3*(size_t)N);
+    std::vector<unsigned char> wrap_group((size_t)N);
+    std::vector<REAL> raw_force(4*(size_t)N_total);
+    #pragma omp parallel for num_threads(HOST_OMP_THREADS)
+    for (int i = 0; i < N; ++i)
+        wrap_group[i] = pds_randomize_particle(pds_q+4*(size_t)i, (double)PDS_R_CURV, rotation,
+                                               &randomized_q[4*(size_t)i], &randomized_x[3*(size_t)i]);
+    const REAL *tree_x = randomized_x.data();
+    REAL *field_q = randomized_q.data();
+#else
+    const REAL *tree_x = x;
+    REAL *field_q = pds_q;
+#endif
     /* ── Build the flattened octree on the host via a Morton sort (parallel) ── */
     REAL Max_radius = 0.0;
     #pragma omp parallel for reduction(max:Max_radius)
     for(int i=0;i<N;i++) {
-        REAL r = sqrt(x[3*i]*x[3*i] + x[3*i+1]*x[3*i+1] + x[3*i+2]*x[3*i+2]);
+        REAL r = sqrt(tree_x[3*i]*tree_x[3*i] + tree_x[3*i+1]*tree_x[3*i+1] + tree_x[3*i+2]*tree_x[3*i+2]);
         if(r > Max_radius) Max_radius = r;
     }
     double S0 = 2.00002 * (double)Max_radius;          /* root cube side          */
@@ -1909,9 +1939,9 @@ cudaError_t forces_pds_bh_cuda(REAL* pds_q, REAL* F, int n_GPU, int ID_min, int 
     omp_set_num_threads(HOST_OMP_THREADS);
     #pragma omp parallel for
     for(int i=0;i<N;i++) {
-        double ux = ((double)x[3*i]   - boxlo)*scale;
-        double uy = ((double)x[3*i+1] - boxlo)*scale;
-        double uz = ((double)x[3*i+2] - boxlo)*scale;
+        double ux = ((double)tree_x[3*i]   - boxlo)*scale;
+        double uy = ((double)tree_x[3*i+1] - boxlo)*scale;
+        double uz = ((double)tree_x[3*i+2] - boxlo)*scale;
         uint32_t xi = (ux<=0)?0:((ux>=CELLS-1)?CELLS-1:(uint32_t)ux);
         uint32_t yi = (uy<=0)?0:((uy>=CELLS-1)?CELLS-1:(uint32_t)uy);
         uint32_t zi = (uz<=0)?0:((uz>=CELLS-1)?CELLS-1:(uint32_t)uz);
@@ -1924,9 +1954,9 @@ cudaError_t forces_pds_bh_cuda(REAL* pds_q, REAL* F, int n_GPU, int ID_min, int 
     if(N > 0) {
         if(getenv("PDS_TREE_SERIAL")) {
             tree.clear();
-            pds_morton_build(keys.data(), 0, N, 0, x, M, SOFT_LENGTH, S0, tree);
+            pds_morton_build(keys.data(), 0, N, 0, tree_x, M, SOFT_LENGTH, S0, tree);
         } else {
-            pds_morton_build_par(keys.data(), N, x, M, SOFT_LENGTH, S0, tree);
+            pds_morton_build_par(keys.data(), N, tree_x, M, SOFT_LENGTH, S0, tree);
         }
     } else tree.clear();
     double t_rec = omp_get_wtime() - t_rec0;
@@ -1942,7 +1972,14 @@ cudaError_t forces_pds_bh_cuda(REAL* pds_q, REAL* F, int n_GPU, int ID_min, int 
     if(g_capHtree < (size_t)nnodes) {
         if(g_htree) cudaFreeHost(g_htree);
         size_t cap = (size_t)(nnodes*1.3) + 1024;
-        cudaMallocHost((void**)&g_htree, cap*sizeof(PDSNodeGPU));
+        cudaStatus = cudaMallocHost((void**)&g_htree, cap*sizeof(PDSNodeGPU));
+        if(cudaStatus != cudaSuccess) {
+            g_htree = NULL;
+            g_capHtree = 0;
+            fprintf(stderr, "PDS Barnes-Hut host tree allocation failed: %s\n", cudaGetErrorString(cudaStatus));
+            ForceError = true;
+            return cudaStatus;
+        }
         g_capHtree = cap;
     }
     /*  Morton permutation: thread ii handles the ii-th particle in Z-order, so
@@ -1956,8 +1993,16 @@ cudaError_t forces_pds_bh_cuda(REAL* pds_q, REAL* F, int n_GPU, int ID_min, int 
     if(use_perm) {
         if(g_capHperm < (size_t)N) {
             if(g_hperm) cudaFreeHost(g_hperm);
-            g_capHperm = (size_t)(N*1.05) + 1024;
-            cudaMallocHost((void**)&g_hperm, g_capHperm*sizeof(int));
+            size_t cap = (size_t)(N*1.05) + 1024;
+            cudaStatus = cudaMallocHost((void**)&g_hperm, cap*sizeof(int));
+            if(cudaStatus != cudaSuccess) {
+                g_hperm = NULL;
+                g_capHperm = 0;
+                fprintf(stderr, "PDS Barnes-Hut host permutation allocation failed: %s\n", cudaGetErrorString(cudaStatus));
+                ForceError = true;
+                return cudaStatus;
+            }
+            g_capHperm = cap;
         }
         #pragma omp parallel for schedule(static) num_threads(HOST_OMP_THREADS)
         for(int j=0;j<N;j++) g_hperm[j] = keys[j].idx;
@@ -1965,12 +2010,14 @@ cudaError_t forces_pds_bh_cuda(REAL* pds_q, REAL* F, int n_GPU, int ID_min, int 
 
     memcpy(g_htree, tree.data(), nnodes*sizeof(PDSNodeGPU));
 
-    if(g_reg_q != (void*)pds_q) {
+#ifndef RANDOMIZE_BH
+    if(g_reg_q != (void*)field_q) {
         if(g_reg_q) cudaHostUnregister(g_reg_q);
-        if(cudaHostRegister(pds_q, 4*(size_t)N*sizeof(REAL), cudaHostRegisterDefault) == cudaSuccess)
-            g_reg_q = (void*)pds_q;
+        if(cudaHostRegister(field_q, 4*(size_t)N*sizeof(REAL), cudaHostRegisterDefault) == cudaSuccess)
+            g_reg_q = (void*)field_q;
         else { cudaGetLastError(); g_reg_q = NULL; }
     }
+#endif
     if(g_reg_soft != (void*)SOFT_LENGTH) {
         if(g_reg_soft) cudaHostUnregister(g_reg_soft);
         if(cudaHostRegister(SOFT_LENGTH, (size_t)N*sizeof(REAL), cudaHostRegisterDefault) == cudaSuccess)
@@ -1982,36 +2029,45 @@ cudaError_t forces_pds_bh_cuda(REAL* pds_q, REAL* F, int n_GPU, int ID_min, int 
     #pragma omp parallel num_threads(n_GPU)
     {
         int GPU_ID = omp_get_thread_num();
-        cudaSetDevice(GPU_ID);
+        auto run_gpu = [&]() {
+        auto check_cuda = [&](cudaError_t status) {
+            if(status != cudaSuccess) gpu_errors[GPU_ID] = status;
+            return status == cudaSuccess;
+        };
+        if(!check_cuda(cudaSetDevice(GPU_ID))) return;
         /* __constant__ I* table is per device */
-        cudaError_t cpy = cudaMemcpyToSymbol(PDS_I_STAR_DEV, PDS_I_STAR, 120*4*sizeof(double));
-        if(cpy != cudaSuccess) {
-            fprintf(stderr, "cudaMemcpyToSymbol PDS_I_STAR_DEV failed on GPU %i: %s\n", GPU_ID, cudaGetErrorString(cpy));
-            cudaStatus = cpy;
-        }
+        if(!check_cuda(cudaMemcpyToSymbol(PDS_I_STAR_DEV, PDS_I_STAR, 120*4*sizeof(double)))) return;
         cudaDeviceProp deviceProp;
-        cudaGetDeviceProperties(&deviceProp, GPU_ID);
+        if(!check_cuda(cudaGetDeviceProperties(&deviceProp, GPU_ID))) return;
         int mprocessors = deviceProp.multiProcessorCount;
 
         int N_GPU = N_total / n_GPU;
         int GPU_index_min = ID_min + GPU_ID * N_GPU;
         if(GPU_ID == n_GPU - 1) N_GPU = ID_max - GPU_index_min + 1;
-        int nthreads = 32 * mprocessors * BLOCKSIZE;
-
         /* (Re)allocate persistent device buffers only when they need to grow. */
         if(g_capN[GPU_ID] < (size_t)N) {
             if(g_dq[GPU_ID])    cudaFree(g_dq[GPU_ID]);
             if(g_dsoft[GPU_ID]) cudaFree(g_dsoft[GPU_ID]);
             if(g_dF[GPU_ID])    cudaFree(g_dF[GPU_ID]);
-            cudaMalloc((void**)&g_dq[GPU_ID],    4*(size_t)N*sizeof(REAL));
-            cudaMalloc((void**)&g_dsoft[GPU_ID],   (size_t)N*sizeof(REAL));
-            cudaMalloc((void**)&g_dF[GPU_ID],    3*(size_t)N*sizeof(REAL));
+            g_dq[GPU_ID] = NULL;
+            g_dsoft[GPU_ID] = NULL;
+            g_dF[GPU_ID] = NULL;
+            g_capN[GPU_ID] = 0;
+            if(!check_cuda(cudaMalloc((void**)&g_dq[GPU_ID], 4*(size_t)N*sizeof(REAL)))) return;
+            if(!check_cuda(cudaMalloc((void**)&g_dsoft[GPU_ID], (size_t)N*sizeof(REAL)))) return;
+#ifdef RANDOMIZE_BH
+            if(!check_cuda(cudaMalloc((void**)&g_dF[GPU_ID], 4*(size_t)N*sizeof(REAL)))) return;
+#else
+            if(!check_cuda(cudaMalloc((void**)&g_dF[GPU_ID], 3*(size_t)N*sizeof(REAL)))) return;
+#endif
             g_capN[GPU_ID] = (size_t)N;
         }
         if(g_capTree[GPU_ID] < (size_t)nnodes) {
             if(g_dtree[GPU_ID]) cudaFree(g_dtree[GPU_ID]);
+            g_dtree[GPU_ID] = NULL;
             size_t cap = (size_t)(nnodes*1.3) + 1024;
-            cudaMalloc((void**)&g_dtree[GPU_ID], cap*sizeof(PDSNodeDev));
+            g_capTree[GPU_ID] = 0;
+            if(!check_cuda(cudaMalloc((void**)&g_dtree[GPU_ID], cap*sizeof(PDSNodeDev)))) return;
             g_capTree[GPU_ID] = cap;
         }
         size_t chunk = (size_t)PDS_TREE_CHUNK_NODES;
@@ -2019,32 +2075,37 @@ cudaError_t forces_pds_bh_cuda(REAL* pds_q, REAL* F, int n_GPU, int ID_min, int 
         if(g_capStage[GPU_ID] < chunk) {
             for(int b=0; b<2; b++) {
                 if(g_dstage[GPU_ID][b]) cudaFree(g_dstage[GPU_ID][b]);
-                cudaMalloc((void**)&g_dstage[GPU_ID][b], chunk*sizeof(PDSNodeGPU));
-                if(!g_cstream[GPU_ID][b]) cudaStreamCreate(&g_cstream[GPU_ID][b]);
+                g_dstage[GPU_ID][b] = NULL;
+                g_capStage[GPU_ID] = 0;
+                if(!check_cuda(cudaMalloc((void**)&g_dstage[GPU_ID][b], chunk*sizeof(PDSNodeGPU)))) return;
+                if(!g_cstream[GPU_ID][b] && !check_cuda(cudaStreamCreate(&g_cstream[GPU_ID][b]))) return;
             }
             g_capStage[GPU_ID] = chunk;
         }
 
         double tp0 = omp_get_wtime();
-        cudaMemcpy(g_dq[GPU_ID],    pds_q,       4*(size_t)N*sizeof(REAL),         cudaMemcpyHostToDevice);
-        cudaMemcpy(g_dsoft[GPU_ID], SOFT_LENGTH,   (size_t)N*sizeof(REAL),         cudaMemcpyHostToDevice);
+        if(!check_cuda(cudaMemcpy(g_dq[GPU_ID], field_q, 4*(size_t)N*sizeof(REAL), cudaMemcpyHostToDevice))) return;
+        if(!check_cuda(cudaMemcpy(g_dsoft[GPU_ID], SOFT_LENGTH, (size_t)N*sizeof(REAL), cudaMemcpyHostToDevice))) return;
         double tp1 = omp_get_wtime();
         for(size_t j0 = 0, b = 0; j0 < (size_t)nnodes; j0 += chunk, b ^= 1) {
             size_t m = (size_t)nnodes - j0; if(m > chunk) m = chunk;
-            cudaMemcpyAsync(g_dstage[GPU_ID][b], g_htree + j0, m*sizeof(PDSNodeGPU),
-                            cudaMemcpyHostToDevice, g_cstream[GPU_ID][b]);
+            if(!check_cuda(cudaMemcpyAsync(g_dstage[GPU_ID][b], g_htree + j0, m*sizeof(PDSNodeGPU),
+                                           cudaMemcpyHostToDevice, g_cstream[GPU_ID][b]))) return;
             PDSTreeConvertKernel<<<256, 256, 0, g_cstream[GPU_ID][b]>>>(
                 (int)m, g_dstage[GPU_ID][b], g_dtree[GPU_ID] + j0, (double)PDS_R_CURV);
         }
-        cudaStreamSynchronize(g_cstream[GPU_ID][0]);
-        cudaStreamSynchronize(g_cstream[GPU_ID][1]);
+        for(int b = 0; b < 2; ++b) {
+            if(!check_cuda(cudaStreamSynchronize(g_cstream[GPU_ID][b]))) return;
+        }
         if(use_perm) {
             if(g_capPerm[GPU_ID] < (size_t)N) {
                 if(g_dperm[GPU_ID]) cudaFree(g_dperm[GPU_ID]);
-                cudaMalloc((void**)&g_dperm[GPU_ID], (size_t)N*sizeof(int));
+                g_dperm[GPU_ID] = NULL;
+                g_capPerm[GPU_ID] = 0;
+                if(!check_cuda(cudaMalloc((void**)&g_dperm[GPU_ID], (size_t)N*sizeof(int)))) return;
                 g_capPerm[GPU_ID] = (size_t)N;
             }
-            cudaMemcpy(g_dperm[GPU_ID], g_hperm, (size_t)N*sizeof(int), cudaMemcpyHostToDevice);
+            if(!check_cuda(cudaMemcpy(g_dperm[GPU_ID], g_hperm, (size_t)N*sizeof(int), cudaMemcpyHostToDevice))) return;
         }
         double tp2 = omp_get_wtime();
 
@@ -2057,16 +2118,49 @@ cudaError_t forces_pds_bh_cuda(REAL* pds_q, REAL* F, int n_GPU, int ID_min, int 
             (double)PDS_R_CURV, theta2,
             GPU_index_min, GPU_index_min + N_GPU - 1,
             use_perm ? g_dperm[GPU_ID] : NULL);
-        cudaDeviceSynchronize();
+        if(!check_cuda(cudaDeviceSynchronize())) return;
         double tp3 = omp_get_wtime();
 
-        cudaMemcpy(&F[3*(GPU_index_min - ID_min)], g_dF[GPU_ID], 3*N_GPU*sizeof(REAL), cudaMemcpyDeviceToHost);
+#ifdef RANDOMIZE_BH
+        cudaError_t copy_status = cudaMemcpy(&raw_force[4*(size_t)(GPU_index_min - ID_min)], g_dF[GPU_ID], 4*(size_t)N_GPU*sizeof(REAL), cudaMemcpyDeviceToHost);
+#else
+        cudaError_t copy_status = cudaMemcpy(&F[3*(GPU_index_min - ID_min)], g_dF[GPU_ID], 3*N_GPU*sizeof(REAL), cudaMemcpyDeviceToHost);
+#endif
+        if(copy_status != cudaSuccess) gpu_errors[GPU_ID] = copy_status;
         if(GPU_ID==0 && rank==0 && getenv("PDS_GPU_PROF"))
             printf("      [gpu: H2D q+soft %.4fs, H2D tree %.4fs (%.0f MB), kernel %.4fs, D2H F %.4fs]\n",
                    tp1-tp0, tp2-tp1, nnodes*sizeof(PDSNodeGPU)/1048576.0, tp3-tp2,
                    omp_get_wtime()-tp3);
+        };
+        run_gpu();
     }
 
+    for (int gpu = 0; gpu < n_GPU; ++gpu) {
+        if (gpu_errors[gpu] != cudaSuccess) {
+            fprintf(stderr, "PDS Barnes-Hut force calculation failed on GPU %d: %s\n",
+                    gpu, cudaGetErrorString(gpu_errors[gpu]));
+            ForceError = true;
+            return gpu_errors[gpu];
+        }
+    }
+
+#ifdef RANDOMIZE_BH
+    #pragma omp parallel for schedule(static) num_threads(HOST_OMP_THREADS)
+    for (int pp = 0; pp < N_total; ++pp) {
+        int i = use_perm ? g_hperm[ID_min + pp] : ID_min + pp;
+        double tangent[4], original[4];
+        for (int k = 0; k < 4; ++k) tangent[k] = raw_force[4*(size_t)pp+k];
+        pds_unrandomize_force(rotation, wrap_group[i], tangent, original);
+#ifdef PDS_INTRINSIC
+        for (int k = 0; k < 3; ++k) F[3*(size_t)(i-ID_min)+k] = (REAL)original[k+1];
+#else
+        double invOmega = 1.0/(1.0+(double)pds_q[4*(size_t)i]);
+        for (int k = 0; k < 3; ++k)
+            F[3*(size_t)(i-ID_min)+k] = (REAL)((original[k+1] -
+                (double)pds_q[4*(size_t)i+k+1]*original[0]*invOmega)*invOmega);
+#endif
+    }
+#else
     if(use_perm) {
         /*  F came back in Z-order; put it back in particle order. */
         static std::vector<REAL> Fs;
@@ -2081,6 +2175,7 @@ cudaError_t forces_pds_bh_cuda(REAL* pds_q, REAL* F, int n_GPU, int ID_min, int 
         }
         memcpy(F, Fs.data(), nf*sizeof(REAL));
     }
+#endif
 
     double omp_end_time = omp_get_wtime();
     printf("CUDA PDS tree force calculation finished on MPI task %i. Wall-clock time = %fs  [tree build %.4fs (%.0f%%)].\n",
@@ -2157,7 +2252,8 @@ cudaError_t forces_pds_cuda(REAL* pds_q, REAL* F, int n_GPU, int ID_min, int ID_
 void forces_pds(REAL* pds_q, REAL* F, int ID_min, int ID_max)
 {
 #if defined(USE_BH)
-    forces_pds_bh_cuda(pds_q, F, n_GPU, ID_min, ID_max);
+    if (forces_pds_bh_cuda(pds_q, F, n_GPU, ID_min, ID_max) != cudaSuccess)
+        MPI_Abort(MPI_COMM_WORLD, 1);
 #else
     forces_pds_cuda(pds_q, F, n_GPU, ID_min, ID_max);
 #endif

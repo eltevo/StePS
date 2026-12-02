@@ -39,6 +39,17 @@ q ∈ domain  ⟺  q₀ = max_{g ∈ I*} (q · g)
 Boundary wrapping is equivalent to finding the nearest domain centre and left-multiplying by its
 conjugate.
 
+With `USE_BH` and `RANDOMIZE_BH`, each force evaluation samples a uniform unit
+quaternion `s` and applies the right action `q -> q s`. This is an S³ rotation
+that descends to an isometry of PDS because `(g q) s = g (q s)` for every
+`g` in I*. An arbitrary left rotation would not generally preserve the fixed
+I* identifications. Rotated particles are wrapped into the fundamental domain
+for tree construction; the inverse wrap and right rotation are applied to the
+4D force tangent before the original-coordinate force is returned. The sampled
+quaternion is printed on each MPI rank. Simulation positions are not modified.
+The temporary rotated positions, wrap indices and (on CUDA) raw tangents require
+additional memory when randomization is enabled.
+
 ### Force Law
 
 The gravitational force on S³ uses the **background-compensated kernel** (per unit

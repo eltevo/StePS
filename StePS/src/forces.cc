@@ -18,6 +18,7 @@
 #include <math.h>
 #include <omp.h>
 #include <time.h>
+#include <vector>
 #include "mpi.h"
 #include "global_variables.h"
 
@@ -1500,10 +1501,11 @@ void forces_periodic_z(REAL* x, REAL* F, int ID_min, int ID_max)
  *  conformal factor of the stereographic map); isometries preserve it, so the
  *  imaged node has the same angular size.                                      */
 static void compute_BH_pds_force_image(OctreeNode *node, const double qi[4],
-        double soft_i, int g, double theta2, double R_curv,
+        double soft_i, int g, int target, double theta2, double R_curv,
         double *F0, double *Fx, double *Fy, double *Fz)
 {
     if(node == NULL || node->mass == 0.0) return;
+    if(node->particle_index == target && fabs(PDS_I_STAR[g][0]) > 1.0 - 1e-12) return;
 
     double r2 = (double)node->com_x*node->com_x
               + (double)node->com_y*node->com_y
@@ -1529,7 +1531,7 @@ static void compute_BH_pds_force_image(OctreeNode *node, const double qi[4],
         return;
     }
     for(int c = 0; c < 8; c++)
-        compute_BH_pds_force_image(node->children[c], qi, soft_i, g, theta2, R_curv, F0, Fx, Fy, Fz);
+        compute_BH_pds_force_image(node->children[c], qi, soft_i, g, target, theta2, R_curv, F0, Fx, Fy, Fz);
 }
 
 void forces_pds_bh(REAL* pds_q, REAL* F, int ID_min, int ID_max)
@@ -1539,14 +1541,31 @@ void forces_pds_bh(REAL* pds_q, REAL* F, int ID_min, int ID_max)
     double R_curv = (double)PDS_R_CURV;
     double theta2 = (double)THETA * (double)THETA;
 
+#ifdef RANDOMIZE_BH
+    double rotation[4];
+    pds_random_rotation(rotation);
+    printf("MPI task %i: PDS octree random S^3 right-rotation quaternion (%.6g, %.6g, %.6g, %.6g).\n",
+           rank, rotation[0], rotation[1], rotation[2], rotation[3]);
+    std::vector<REAL> randomized_q(4*(size_t)N), randomized_x(3*(size_t)N);
+    std::vector<unsigned char> wrap_group((size_t)N);
+    #pragma omp parallel for
+    for (int i = 0; i < N; ++i)
+        wrap_group[i] = pds_randomize_particle(pds_q+4*(size_t)i, R_curv, rotation,
+                                               &randomized_q[4*(size_t)i], &randomized_x[3*(size_t)i]);
+    REAL *tree_x = randomized_x.data();
+    const REAL *field_q = randomized_q.data();
+#else
+    REAL *tree_x = x;
+    const REAL *field_q = pds_q;
+#endif
     /* Build the octree over ALL N particles from the stereographic coords x[] */
     REAL Max_radius = 0.0;
     for(int i = 0; i < N; i++) {
-        REAL r = sqrt(x[3*i]*x[3*i] + x[3*i+1]*x[3*i+1] + x[3*i+2]*x[3*i+2]);
+        REAL r = sqrt(tree_x[3*i]*tree_x[3*i] + tree_x[3*i+1]*tree_x[3*i+1] + tree_x[3*i+2]*tree_x[3*i+2]);
         if(r > Max_radius) Max_radius = r;
     }
     OctreeNode *root = create_node(0.0, 0.0, 0.0, 2.00002*Max_radius);
-    for(int i = 0; i < N; i++) insert_particle(root, x, M, i);
+    for(int i = 0; i < N; i++) insert_particle(root, tree_x, M, i);
 
     int chunk = (ID_max - ID_min + 1) / omp_get_max_threads();
     if(chunk < 1) chunk = 1;
@@ -1554,12 +1573,19 @@ void forces_pds_bh(REAL* pds_q, REAL* F, int ID_min, int ID_max)
     #pragma omp parallel for schedule(dynamic, chunk)
     for(int i = ID_min; i <= ID_max; i++)
     {
-        double qi[4] = {(double)pds_q[4*i], (double)pds_q[4*i+1],
-                        (double)pds_q[4*i+2], (double)pds_q[4*i+3]};
+        double qi[4] = {(double)field_q[4*i], (double)field_q[4*i+1],
+                        (double)field_q[4*i+2], (double)field_q[4*i+3]};
         double soft_i = (double)SOFT_LENGTH[i];
         double F0 = 0.0, Fx = 0.0, Fy = 0.0, Fz = 0.0;
         for(int g = 0; g < PDS_N_ISTAR; g++)
-            compute_BH_pds_force_image(root, qi, soft_i, g, theta2, R_curv, &F0, &Fx, &Fy, &Fz);
+            compute_BH_pds_force_image(root, qi, soft_i, g, i, theta2, R_curv, &F0, &Fx, &Fy, &Fz);
+#ifdef RANDOMIZE_BH
+        double rotated_force[4] = {F0, Fx, Fy, Fz}, original_force[4];
+        pds_unrandomize_force(rotation, wrap_group[i], rotated_force, original_force);
+        F0 = original_force[0]; Fx = original_force[1];
+        Fy = original_force[2]; Fz = original_force[3];
+        for (int k = 0; k < 4; ++k) qi[k] = (double)pds_q[4*i+k];
+#endif
         /* Stereographic pushforward of the 4D geodesic tangent force.  The kernel
          * returns the PHYSICAL geodesic acceleration as a tangent t at q (t _|_ q),
          * but the drift integrates the position in the conformally-flat stereographic

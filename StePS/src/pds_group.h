@@ -375,7 +375,7 @@ static inline int pds_in_domain(const double q[4])
  *
  *  After wrapping, q'[0] ≥ 0 (canonical sign convention for PDS).
  *  Writes result to q_out[4]; q and q_out may alias. */
-static inline void pds_wrap(const double q[4], double q_out[4])
+static inline int pds_wrap_index(const double q[4], double q_out[4])
 {
     if(!PDS_ISTAR_READY) pds_init();
     int    best   = 0;
@@ -390,7 +390,49 @@ static inline void pds_wrap(const double q[4], double q_out[4])
     pds_quat_mult(gconj, q, tmp);
     pds_normalise(tmp);
     for(int k = 0; k < 4; k++) q_out[k] = tmp[k];
+    return best;
 }
+
+static inline void pds_wrap(const double q[4], double q_out[4])
+{
+    (void)pds_wrap_index(q, q_out);
+}
+
+#if defined(USE_BH) && defined(RANDOMIZE_BH)
+/* Right multiplication commutes with the left I* deck action. */
+static inline void pds_random_rotation(double rotation[4])
+{
+    const double u = (double)rand() / ((double)RAND_MAX + 1.0);
+    const double a = 2.0*M_PI*(double)rand() / ((double)RAND_MAX + 1.0);
+    const double b = 2.0*M_PI*(double)rand() / ((double)RAND_MAX + 1.0);
+    rotation[0] = sqrt(1.0-u)*sin(a);
+    rotation[1] = sqrt(1.0-u)*cos(a);
+    rotation[2] = sqrt(u)*sin(b);
+    rotation[3] = sqrt(u)*cos(b);
+}
+
+static inline int pds_randomize_particle(const REAL *q, double radius,
+                                         const double rotation[4], REAL *q_out, REAL *x_out)
+{
+    double in[4] = {(double)q[0], (double)q[1], (double)q[2], (double)q[3]};
+    double rotated[4], wrapped[4];
+    pds_quat_mult(in, rotation, rotated);
+    int group = pds_wrap_index(rotated, wrapped);
+    for (int k = 0; k < 4; ++k) q_out[k] = (REAL)wrapped[k];
+    for (int k = 0; k < 3; ++k)
+        x_out[k] = (REAL)(radius*wrapped[k+1]/(1.0+wrapped[0]));
+    return group;
+}
+
+static inline void pds_unrandomize_force(const double rotation[4], int group,
+                                         const double input[4], double output[4])
+{
+    double unwrapped[4], inverse[4];
+    pds_quat_mult(PDS_I_STAR[group], input, unwrapped);
+    pds_quat_conj(rotation, inverse);
+    pds_quat_mult(unwrapped, inverse, output);
+}
+#endif
 
 /* ─── Stereographic velocity transformation under face identification ───────── */
 
