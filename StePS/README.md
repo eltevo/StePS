@@ -411,6 +411,7 @@ Parameter files are plain text files with one keyword and one value per line. Li
 | `FIRST_T_OUT` | First output time or redshift, depending on `OUTPUT_TIME_VARIABLE`. |
 | `H_OUT` | Output spacing in time or redshift, depending on `OUTPUT_TIME_VARIABLE`. |
 | `SNAPSHOT_START_NUMBER` | Initial snapshot number for restart or continuation workflows. |
+| `RESTART` | `0` (default) starts normally; `1` resumes from the latest snapshot in `OUT_DIR`. Other values are errors. |
 | `H_INDEPENDENT_UNITS` | `0` = Mpc/Msol-style units, `1` = Mpc/h and Msol/h-style units. |
 | `TIME_LIMIT_IN_MIN` | Wall-clock time limit in minutes. `0` or omitted disables the limit. |
 
@@ -464,11 +465,42 @@ z*.dat, t*.dat:
 x[Mpc]  y[Mpc]  z[Mpc]  v_x[km/s]  v_y[km/s]  v_z[km/s]  M[1e11 M_sol]
 ```
 
+ASCII snapshots start with a `# StePS snapshot:` metadata line containing the
+internal time, scale factor, cone particle count, and particle count. StePS can
+read these snapshots as initial conditions; external readers must skip the
+comment line.
+
+### Restarting
+
+Set `RESTART 1` and leave `OUT_DIR` and `OUTPUT_FORMAT` pointing to the existing
+run. StePS chooses the highest numbered HDF5 snapshot or the ASCII snapshot
+with the latest saved simulation time, and uses its state instead of `IC_FILE`,
+`IC_FORMAT`, `a_start`, and `SNAPSHOT_START_NUMBER`. HDF5 restart reads the
+scale factor or time from the snapshot header, keep the simulation's cosmology,
+integration mode, units, topology, and output schedule consistent with the
+ checkpoint. ASCII restart requires the metadata header described above. Existing
+snapshots are not overwritten. Increase `a_max` if the checkpoint has already
+reached the former end of the run.
+
+Timestep numbering resumes from the number of data rows through the first
+matching checkpoint in `Logfile.dat`. The logfile remains append-only, so
+repeated or branched histories can make that count differ from the original
+run's timestep. If the logfile is missing, invalid, or has no matching row,
+StePS warns and starts numbering at zero.
+
+For R^3 redshift-cone runs, the snapshot records the number of cone entries
+already written. Restart restores the saved particle IDs and removes later
+cone entries before continuing. HDF5 cone files record their valid entry count
+in `/Header/StePS_ValidCount`; the datasets remain allocated for all particles.
+
+Important note: Restart restores snapshot state, not the original adaptive timestep
+or random-number generator state, so it is not a bitwise continuation.
+
 Redshift-cone ASCII output:
 
 ```text
 redshift_cone.dat:
-x[Mpc]  y[Mpc]  z[Mpc]  v_x[km/s]  v_y[km/s]  v_z[km/s]  M[1e11 M_sol]  R[Mpc]  z
+x[Mpc]  y[Mpc]  z[Mpc]  v_x[km/s]  v_y[km/s]  v_z[km/s]  M[1e11 M_sol]  R[Mpc]  z  particle_ID
 ```
 
 ### Log Files

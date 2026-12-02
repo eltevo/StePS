@@ -27,6 +27,10 @@
 #include <iomanip>
 #include <limits>
 #include <sstream>
+#include <dirent.h>
+#include <cerrno>
+#include <climits>
+#include <cctype>
 #include <unistd.h>
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -37,6 +41,24 @@
 #include <hdf5.h>
 
 void write_header_attributes_in_hdf5(hid_t handle);
+
+static void check_hdf5_write(herr_t status, const char *filename)
+{
+	if(status < 0)
+	{
+		fprintf(stderr, "Error: cannot write HDF5 data to %s.\n", filename);
+		abort();
+	}
+}
+
+static void check_hdf5_read(herr_t status, const char *filename)
+{
+	if(status < 0)
+	{
+		fprintf(stderr, "Error: cannot read HDF5 data from %s.\n", filename);
+		abort();
+	}
+}
 #endif
 
 //Functions for reading GADGET2 format IC
@@ -59,6 +81,535 @@ int file_exist(char *file_name)
 int dir_exist(char *dir_name)
 {
 	return path_has_type(dir_name, S_IFDIR);
+}
+
+bool restart_finite(double value)
+{
+	uint64_t bits;
+	static_assert(sizeof(bits) == sizeof(value), "double must be 64-bit");
+	memcpy(&bits, &value, sizeof(bits));
+	return (bits & UINT64_C(0x7ff0000000000000)) != UINT64_C(0x7ff0000000000000);
+}
+
+static bool snapshot_name(const char *name, const char *prefix, const char *suffix,
+                          unsigned long long &number)
+{
+	size_t prefix_len = strlen(prefix), suffix_len = strlen(suffix), len = strlen(name);
+	if(len <= prefix_len + suffix_len || strncmp(name, prefix, prefix_len) != 0 ||
+	   strcmp(name + len - suffix_len, suffix) != 0)
+		return false;
+	const char *digits = name + prefix_len;
+	const char *end = name + len - suffix_len;
+	const char *restart_suffix = strstr(digits, "_restart_");
+	if(restart_suffix && strcmp(suffix, ".dat") == 0)
+	{
+		const char *serial = restart_suffix + strlen("_restart_");
+		if(serial == end)
+			return false;
+		for(const char *p = serial; p < end; ++p)
+			if(!isdigit((unsigned char)*p))
+				return false;
+		end = restart_suffix;
+	}
+	if(*digits == '-' && strcmp(suffix, ".dat") == 0)
+		++digits;
+	if(digits == end)
+		return false;
+	for(const char *p = digits; p != end; ++p)
+		if(!isdigit((unsigned char)*p))
+			return false;
+	errno = 0;
+	char *parsed_end;
+	number = strtoull(digits, &parsed_end, 10);
+	return errno == 0 && parsed_end == end;
+}
+
+static bool read_ascii_restart_header(const std::string &path, double &time,
+                                      double &scale, long long &cone_count, bool validate_particles)
+{
+	FILE *file = fopen(path.c_str(), "r");
+	if(!file)
+		return false;
+	char line[1024], extra;
+	int particles;
+	bool valid = fgets(line, sizeof(line), file) &&
+		sscanf(line, "# StePS snapshot: time_internal=%lf a=%lf cone_count=%lld particles=%d %c",
+		       &time, &scale, &cone_count, &particles, &extra) == 4 && particles > 0;
+	long long lines = 0;
+	while(validate_particles && valid && fgets(line, sizeof(line), file))
+	{
+		double columns[7];
+		if(sscanf(line, "%lf %lf %lf %lf %lf %lf %lf %c", &columns[0], &columns[1],
+		          &columns[2], &columns[3], &columns[4], &columns[5], &columns[6], &extra) != 7)
+			valid = false;
+		for(int i = 0; valid && i < 7; ++i)
+			valid = restart_finite(columns[i]);
+		++lines;
+	}
+	valid = valid && !ferror(file) && (!validate_particles || lines == particles) && cone_count <= particles;
+	fclose(file);
+	return valid && restart_finite(time) && restart_finite(scale) &&
+	       time >= 0 && scale > 0 && cone_count >= -1;
+}
+
+#ifdef HAVE_HDF5
+static bool read_scalar_attribute(hid_t group, const char *name, hid_t type, void *value)
+{
+	hid_t attribute = -1;
+	H5E_BEGIN_TRY { attribute = H5Aopen(group, name, H5P_DEFAULT); } H5E_END_TRY;
+	if(attribute < 0)
+		return false;
+	hid_t space = H5Aget_space(attribute);
+	bool ok = space >= 0 && H5Sget_simple_extent_npoints(space) == 1 &&
+	          H5Aread(attribute, type, value) >= 0;
+	if(space >= 0) H5Sclose(space);
+	H5Aclose(attribute);
+	return ok;
+}
+
+static bool restart_dataset_shape(hid_t file, const char *name, int particles, int rank, H5T_class_t kind)
+{
+	hid_t dataset = -1;
+	H5E_BEGIN_TRY { dataset = H5Dopen2(file, name, H5P_DEFAULT); } H5E_END_TRY;
+	if(dataset < 0)
+		return false;
+	hid_t space = H5Dget_space(dataset), type = H5Dget_type(dataset);
+	hsize_t dims[2] = {0, 0};
+	bool ok = space >= 0 && type >= 0 && H5Tget_class(type) == kind &&
+	          (kind != H5T_FLOAT || H5Tequal(type, H5T_NATIVE_FLOAT) > 0 ||
+	           H5Tequal(type, H5T_NATIVE_DOUBLE) > 0) &&
+	          H5Sget_simple_extent_ndims(space) == rank &&
+	          H5Sget_simple_extent_dims(space, dims, NULL) >= 0 &&
+	          dims[0] == (hsize_t)particles && (rank == 1 || dims[1] == 3);
+	if(type >= 0) H5Tclose(type);
+	if(space >= 0) H5Sclose(space);
+	H5Dclose(dataset);
+	return ok;
+}
+
+static bool valid_hdf5_restart_snapshot(hid_t file, hid_t header, int cone_count)
+{
+	hid_t attr = -1;
+	H5E_BEGIN_TRY { attr = H5Aopen(header, "NumPart_ThisFile", H5P_DEFAULT); } H5E_END_TRY;
+	if(attr < 0)
+		return false;
+	hid_t space = H5Aget_space(attr);
+	int counts[6] = {0};
+	bool ok = space >= 0 && H5Sget_simple_extent_npoints(space) == 6 &&
+	          H5Aread(attr, H5T_NATIVE_INT, counts) >= 0 && counts[1] > 0 &&
+	          (cone_count < 0 || cone_count <= counts[1]);
+	if(space >= 0) H5Sclose(space);
+	H5Aclose(attr);
+	return ok &&
+	       restart_dataset_shape(file, "/PartType1/Coordinates", counts[1], 2, H5T_FLOAT) &&
+	       restart_dataset_shape(file, "/PartType1/Velocities", counts[1], 2, H5T_FLOAT) &&
+	       restart_dataset_shape(file, "/PartType1/Masses", counts[1], 1, H5T_FLOAT) &&
+	       restart_dataset_shape(file, "/PartType1/ParticleIDs", counts[1], 1, H5T_INTEGER);
+}
+#endif
+
+static int recover_restart_timestep(double checkpoint_time, double checkpoint_scale, bool match_time)
+{
+	std::string path = std::string(OUT_DIR) + "Logfile.dat";
+	std::ifstream logfile(path.c_str());
+	if(!logfile.is_open())
+	{
+		if(errno == ENOENT)
+		{
+			fprintf(stderr, "Warning: restart logfile %s is missing; timestep numbering starts at zero.\n", path.c_str());
+			return 0;
+		}
+		fprintf(stderr, "Error: cannot open restart logfile %s: %s\n", path.c_str(), strerror(errno));
+		return -1;
+	}
+
+	// Compare at the precision written by Log_write, not the snapshot's full precision.
+	char formatted[512];
+	int length = snprintf(formatted, sizeof(formatted), "%.15f", match_time ? checkpoint_time : checkpoint_scale);
+	if(length < 0 || length >= (int)sizeof(formatted))
+	{
+		fprintf(stderr, "Error: cannot format the restart checkpoint for logfile matching.\n");
+		return -1;
+	}
+	double target = strtod(formatted, NULL);
+	std::string line;
+	int count = 0;
+	while(std::getline(logfile, line))
+	{
+		size_t start = line.find_first_not_of(" \t\r");
+		if(start == std::string::npos || line[start] == '#' ||
+		   (count == 0 && line.compare(start, strlen("Tabulated expansion history from "),
+		                               "Tabulated expansion history from ") == 0))
+			continue;
+		double time, scale;
+		if(sscanf(line.c_str(), "%lf %*s %*s %lf", &time, &scale) != 2 ||
+		   !restart_finite(time) || !restart_finite(scale))
+		{
+			fprintf(stderr, "Warning: invalid data in restart logfile %s; timestep numbering starts at zero.\n", path.c_str());
+			return 0;
+		}
+		if(count == INT_MAX)
+		{
+			fprintf(stderr, "Error: restart timestep count exceeds the supported range.\n");
+			return -1;
+		}
+		++count;
+		if((match_time ? time : scale) == target)
+			return count;
+	}
+	if(logfile.bad())
+	{
+		fprintf(stderr, "Error: cannot read restart logfile %s.\n", path.c_str());
+		return -1;
+	}
+	fprintf(stderr, "Warning: checkpoint not found in restart logfile %s; timestep numbering starts at zero.\n", path.c_str());
+	return 0;
+}
+
+int prepare_restart()
+{
+	DIR *dir = opendir(OUT_DIR);
+	if(!dir)
+	{
+		fprintf(stderr, "Error: cannot open restart directory %s: %s\n", OUT_DIR, strerror(errno));
+		return -1;
+	}
+	std::string selected;
+	unsigned long long last_number = 0;
+	double selected_time = -1, selected_scale = 0;
+	long long selected_cone_count = -1;
+	struct dirent *entry;
+	int read_error = 0;
+	while(true)
+	{
+		errno = 0;
+		entry = readdir(dir);
+		if(!entry)
+		{
+			read_error = errno;
+			break;
+		}
+		unsigned long long number;
+		bool matches = OUTPUT_FORMAT == 2 ?
+			snapshot_name(entry->d_name, "snapshot_", ".hdf5", number) :
+			(snapshot_name(entry->d_name, "t", ".dat", number) ||
+			 snapshot_name(entry->d_name, "z", ".dat", number));
+		if(!matches)
+			continue;
+		std::string path = std::string(OUT_DIR) + entry->d_name;
+		struct stat candidate;
+		if(stat(path.c_str(), &candidate) != 0)
+		{
+			fprintf(stderr, "Error: cannot inspect snapshot %s: %s\n", path.c_str(), strerror(errno));
+			closedir(dir);
+			return -1;
+		}
+		if(!S_ISREG(candidate.st_mode))
+			continue;
+		if(OUTPUT_FORMAT == 2)
+		{
+			if(selected.empty() || number > last_number)
+			{
+				selected = path;
+				last_number = number;
+			}
+		}
+		else
+		{
+			double time, scale;
+			long long count;
+			if(!read_ascii_restart_header(path, time, scale, count, false))
+			{
+				fprintf(stderr, "Error: ASCII snapshot %s lacks valid restart metadata.\n", path.c_str());
+				closedir(dir);
+				return -1;
+			}
+			if(selected.empty() || time > selected_time ||
+			   (time == selected_time && count > selected_cone_count))
+			{
+				selected = path;
+				selected_time = time;
+				selected_scale = scale;
+				selected_cone_count = count;
+			}
+		}
+	}
+	closedir(dir);
+	if(read_error || selected.empty())
+	{
+		fprintf(stderr, "Error: cannot find a restart snapshot in %s%s%s.\n", OUT_DIR,
+		        read_error ? ": " : "", read_error ? strerror(read_error) : "");
+		return -1;
+	}
+	if(selected.size() >= sizeof(IC_FILE))
+	{
+		fprintf(stderr, "Error: restart snapshot path is too long.\n");
+		return -1;
+	}
+	if(OUTPUT_FORMAT == 0 &&
+	   !read_ascii_restart_header(selected, selected_time, selected_scale, selected_cone_count, true))
+	{
+		fprintf(stderr, "Error: incomplete or invalid ASCII restart snapshot %s.\n", selected.c_str());
+		return -1;
+	}
+	restart_has_time = true;
+	double checkpoint_log_time = selected_time * UNIT_T;
+	if(OUTPUT_FORMAT == 2)
+	{
+#ifdef HAVE_HDF5
+		if(last_number >= UINT_MAX)
+		{
+			fprintf(stderr, "Error: restart snapshot number is too large.\n");
+			return -1;
+		}
+		hid_t file = -1, header = -1;
+		H5E_BEGIN_TRY {
+			file = H5Fopen(selected.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+			if(file >= 0) header = H5Gopen2(file, "/Header", H5P_DEFAULT);
+		} H5E_END_TRY;
+		double header_time = 0;
+		int cone_count = -1;
+		bool ok = header >= 0 && read_scalar_attribute(header, "Time", H5T_NATIVE_DOUBLE, &header_time);
+		bool has_time = header >= 0 && read_scalar_attribute(header, "StePS_TimeInternal", H5T_NATIVE_DOUBLE, &selected_time);
+		bool has_count = header >= 0 && read_scalar_attribute(header, "StePS_ConeCount", H5T_NATIVE_INT, &cone_count);
+		ok = ok && valid_hdf5_restart_snapshot(file, header, has_count ? cone_count : -1);
+		if(header >= 0) H5Gclose(header);
+		if(file >= 0) H5Fclose(file);
+		if(!ok || !restart_finite(header_time) || (has_time && (!restart_finite(selected_time) || selected_time < 0)) ||
+		   (REDSHIFT_CONE == 1 && (!has_count || cone_count < 0)))
+		{
+			fprintf(stderr, "Error: invalid or missing restart metadata in %s.\n", selected.c_str());
+			return -1;
+		}
+		selected_cone_count = has_count ? cone_count : -1;
+		if(COSMOLOGY == 1 && COMOVING_INTEGRATION == 1)
+		{
+			selected_scale = header_time;
+			restart_has_time = has_time;
+		}
+		else
+		{
+			selected_scale = 1;
+			if(!has_time)
+				selected_time = header_time / UNIT_T;
+		}
+		checkpoint_log_time = has_time ? selected_time * UNIT_T : header_time;
+		N_snapshot = (unsigned int)last_number + 1;
+#else
+		fprintf(stderr, "Error: HDF5 restart requires HDF5 support.\n");
+		return -1;
+#endif
+	}
+	if(!restart_finite(selected_scale) || selected_scale <= 0 ||
+	   (restart_has_time && (!restart_finite(selected_time) || selected_time < 0)) ||
+	   (REDSHIFT_CONE == 1 && selected_cone_count < 0))
+	{
+		fprintf(stderr, "Error: invalid restart state in %s.\n", selected.c_str());
+		return -1;
+	}
+	t = recover_restart_timestep(checkpoint_log_time, selected_scale, restart_has_time);
+	if(t < 0)
+		return -1;
+	memcpy(IC_FILE, selected.c_str(), selected.size() + 1);
+	IC_FORMAT = OUTPUT_FORMAT;
+	a_start = selected_scale;
+	a_prev = COSMOLOGY == 1 ? a_start : 1;
+	restart_time = selected_time;
+	restart_cone_count = selected_cone_count;
+	printf("Restarting from %s (a=%.17g).\n", IC_FILE, a_start);
+	return 0;
+}
+
+static bool record_cone_id(unsigned long long id)
+{
+	if(id >= (unsigned long long)N || IN_CONE[id])
+		return false;
+	IN_CONE[id] = true;
+	return true;
+}
+
+static bool make_restart_temp(const std::string &path, mode_t mode, std::string &temporary)
+{
+	std::string pattern = path + ".restart.XXXXXX";
+	std::vector<char> name(pattern.begin(), pattern.end());
+	name.push_back('\0');
+	int fd = mkstemp(name.data());
+	if(fd < 0)
+		return false;
+	int mode_result = fchmod(fd, mode & 07777);
+	int close_result = close(fd);
+	if(mode_result != 0 || close_result != 0)
+	{
+		remove(name.data());
+		return false;
+	}
+	temporary = name.data();
+	return true;
+}
+
+#ifdef HAVE_HDF5
+static bool hdf5_ids(hid_t file, const char *path, hsize_t count, bool snapshot)
+{
+	hid_t dataset = H5Dopen2(file, path, H5P_DEFAULT);
+	if(dataset < 0)
+		return false;
+	hid_t space = H5Dget_space(dataset);
+	hsize_t dims[1];
+	bool ok = space >= 0 && H5Sget_simple_extent_ndims(space) == 1 &&
+	          H5Sget_simple_extent_dims(space, dims, NULL) >= 0 && dims[0] == (hsize_t)N &&
+	          count <= dims[0];
+	const hsize_t block_size = 4096;
+	std::vector<unsigned long long> ids(block_size);
+	for(hsize_t offset = 0; ok && offset < count; offset += block_size)
+	{
+		hsize_t size = std::min(block_size, count - offset);
+		hid_t memory = H5Screate_simple(1, &size, NULL);
+		ok = memory >= 0 && H5Sselect_hyperslab(space, H5S_SELECT_SET, &offset, NULL, &size, NULL) >= 0 &&
+		     H5Dread(dataset, H5T_NATIVE_ULLONG, memory, space, H5P_DEFAULT, ids.data()) >= 0;
+		if(memory >= 0) H5Sclose(memory);
+		for(hsize_t i = 0; ok && i < size; ++i)
+			ok = snapshot ? ids[i] == offset + i : record_cone_id(ids[i]);
+	}
+	if(space >= 0) H5Sclose(space);
+	H5Dclose(dataset);
+	return ok;
+}
+
+static bool clear_hdf5_cone_tail(hid_t file, const char *name, int rank, hsize_t count)
+{
+	hid_t dataset = H5Dopen2(file, name, H5P_DEFAULT);
+	if(dataset < 0)
+		return false;
+	hid_t space = H5Dget_space(dataset);
+	hsize_t dims[2] = {0, 0};
+	bool ok = space >= 0 && H5Sget_simple_extent_ndims(space) == rank &&
+	          H5Sget_simple_extent_dims(space, dims, NULL) >= 0 && dims[0] == (hsize_t)N &&
+	          (rank == 1 || dims[1] == 3) && count <= dims[0];
+	const hsize_t block_size = 4096;
+	std::vector<double> zeros(block_size * (rank == 2 ? 3 : 1), 0);
+	std::vector<unsigned long long> zero_ids(block_size, 0);
+	bool ids = strcmp(name, "/PartType1/ParticleIDs") == 0;
+	for(hsize_t offset = count; ok && offset < dims[0]; offset += block_size)
+	{
+		hsize_t start[2] = {offset, 0};
+		hsize_t size[2] = {std::min(block_size, dims[0] - offset), 3};
+		hid_t memory = H5Screate_simple(rank, size, NULL);
+		ok = memory >= 0 && H5Sselect_hyperslab(space, H5S_SELECT_SET, start, NULL, size, NULL) >= 0 &&
+		     H5Dwrite(dataset, ids ? H5T_NATIVE_ULLONG : H5T_NATIVE_DOUBLE, memory, space,
+		              H5P_DEFAULT, ids ? (const void *)zero_ids.data() : (const void *)zeros.data()) >= 0;
+		if(memory >= 0) H5Sclose(memory);
+	}
+	if(space >= 0) H5Sclose(space);
+	H5Dclose(dataset);
+	return ok;
+}
+#endif
+
+int restore_restart_cone()
+{
+	if(restart_cone_count < 0 || restart_cone_count > N)
+	{
+		fprintf(stderr, "Error: checkpoint has an invalid cone particle count.\n");
+		return -1;
+	}
+#ifdef HAVE_HDF5
+	if(OUTPUT_FORMAT == 2)
+	{
+		hid_t snapshot = H5Fopen(IC_FILE, H5F_ACC_RDONLY, H5P_DEFAULT);
+		bool ids_ok = snapshot >= 0 && hdf5_ids(snapshot, "/PartType1/ParticleIDs", N, true);
+		if(snapshot >= 0) H5Fclose(snapshot);
+		if(!ids_ok)
+		{
+			fprintf(stderr, "Error: snapshot particle IDs do not match particle order.\n");
+			return -1;
+		}
+	}
+#endif
+	std::string path = std::string(OUT_DIR) + (OUTPUT_FORMAT == 0 ? "redshift_cone.dat" : "redshift_cone.hdf5");
+	struct stat info;
+	if(lstat(path.c_str(), &info) != 0)
+	{
+		if(errno == ENOENT && restart_cone_count == 0)
+			return 0;
+		fprintf(stderr, "Error: cannot access restart cone %s: %s\n", path.c_str(), strerror(errno));
+		return -1;
+	}
+	if(!S_ISREG(info.st_mode))
+	{
+		fprintf(stderr, "Error: restart cone %s is not a regular file.\n", path.c_str());
+		return -1;
+	}
+	std::string temporary;
+	if(!make_restart_temp(path, info.st_mode, temporary))
+	{
+		fprintf(stderr, "Error: cannot create temporary cone file for %s.\n", path.c_str());
+		return -1;
+	}
+	bool ok = true;
+	if(OUTPUT_FORMAT == 0)
+	{
+		std::ifstream input(path.c_str());
+		std::ofstream output(temporary.c_str(), std::ios::trunc);
+		ok = input.is_open() && output.is_open();
+		std::string line;
+		for(long long i = 0; ok && i < restart_cone_count; ++i)
+		{
+			ok = (bool)std::getline(input, line);
+			std::istringstream row(line);
+			double value;
+			for(int col = 0; ok && col < 9; ++col)
+				ok = (bool)(row >> value);
+			unsigned long long id = 0;
+			std::string extra;
+			ok = ok && (bool)(row >> id) && !(row >> extra) && record_cone_id(id);
+			if(ok)
+				output << line << '\n';
+		}
+		output.close();
+		ok = ok && !input.bad() && (bool)output;
+	}
+#ifdef HAVE_HDF5
+	else
+	{
+		std::ifstream input(path.c_str(), std::ios::binary);
+		std::ofstream output(temporary.c_str(), std::ios::binary | std::ios::trunc);
+		ok = ok && input.is_open() && output.is_open();
+		if(ok) output << input.rdbuf();
+		output.close();
+		ok = ok && !input.bad() && (bool)output;
+		hid_t file = ok ? H5Fopen(temporary.c_str(), H5F_ACC_RDWR, H5P_DEFAULT) : -1;
+		hid_t header = file >= 0 ? H5Gopen2(file, "/Header", H5P_DEFAULT) : -1;
+		int valid_count = -1;
+		ok = file >= 0 && header >= 0 &&
+		     read_scalar_attribute(header, "StePS_ValidCount", H5T_NATIVE_INT, &valid_count) &&
+		     valid_count >= restart_cone_count && valid_count <= N &&
+		     hdf5_ids(file, "/PartType1/ParticleIDs", (hsize_t)restart_cone_count, false);
+		const char *datasets[] = {"/PartType1/Coordinates", "/PartType1/Velocities",
+			"/PartType1/ParticleIDs", "/PartType1/Masses", "/PartType1/ComovingDistances",
+			"/PartType1/Redshifts"};
+		for(int i = 0; ok && i < 6; ++i)
+			ok = clear_hdf5_cone_tail(file, datasets[i], i < 2 ? 2 : 1, (hsize_t)restart_cone_count);
+		hid_t attribute = ok ? H5Aopen(header, "StePS_ValidCount", H5P_DEFAULT) : -1;
+		int count = (int)restart_cone_count;
+		ok = ok && attribute >= 0 && H5Awrite(attribute, H5T_NATIVE_INT, &count) >= 0;
+		if(attribute >= 0) H5Aclose(attribute);
+		if(header >= 0) H5Gclose(header);
+		if(file >= 0 && H5Fclose(file) < 0) ok = false;
+		if(ok)
+		{
+			N_redshiftcone = count;
+			HDF5_redshiftcone_firstshell = 0;
+		}
+	}
+#endif
+	if(ok && rename(temporary.c_str(), path.c_str()) == 0)
+	{
+		printf("Restored %lld redshift-cone particles from the checkpoint.\n", restart_cone_count);
+		return 0;
+	}
+	remove(temporary.c_str());
+	fprintf(stderr, "Error: cannot safely restore redshift cone %s.\n", path.c_str());
+	return -1;
 }
 
 #if defined(USE_BH) && !defined(PERIODIC) && !defined(POINCARE_DODECAHEDRAL)
@@ -178,6 +729,17 @@ int measure_N_part_from_ascii_snapshot(char * filename)
 		++lines;
 	fclose(inputfile);
 	return lines;
+}
+
+static int snapshot_cone_count()
+{
+	if(REDSHIFT_CONE != 1)
+		return -1;
+	int count = 0;
+	for(int i = 0; i < N; ++i)
+		if(IN_CONE[i])
+			++count;
+	return count;
 }
 
 #if COSMOPARAM==-1
@@ -408,6 +970,11 @@ void write_redshift_cone(REAL *x, REAL *v, double *limits, int z_index, int delt
 	if(OUTPUT_FORMAT == 0)
 	{
 		FILE *redshiftcone_file = fopen(filename, "a");
+		if(!redshiftcone_file)
+		{
+			fprintf(stderr, "Error: cannot open redshift cone %s.\n", filename);
+			abort();
+		}
 		if(ALL == 0)
 		{
 			for(i=0; i<N; i++)
@@ -460,7 +1027,12 @@ void write_redshift_cone(REAL *x, REAL *v, double *limits, int z_index, int delt
 				}
 			}
 		}
-		fclose(redshiftcone_file);
+		int write_error = ferror(redshiftcone_file);
+		if(fclose(redshiftcone_file) != 0 || write_error)
+		{
+			fprintf(stderr, "Error: cannot finish writing redshift cone %s.\n", filename);
+			abort();
+		}
 	}
 	#ifdef HAVE_HDF5
 	char buf[500];
@@ -489,6 +1061,11 @@ void write_redshift_cone(REAL *x, REAL *v, double *limits, int z_index, int delt
 			//this is the first shell of the HDF5 format redshift cone.
 			//Creating and saving the empty redshiftcone file.
 			redshiftcone = H5Fcreate(filename, H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+			if(redshiftcone < 0)
+			{
+				fprintf(stderr, "Error: cannot create redshift cone %s.\n", filename);
+				abort();
+			}
 			//Output file created. Creating the header group, and write the header into the file
 			headergrp = H5Gcreate(redshiftcone, "/Header", 0, H5P_DEFAULT,H5P_DEFAULT);
 			//This code only uses DM particles, so type=1 (we do this for gadget compatibility)
@@ -496,6 +1073,18 @@ void write_redshift_cone(REAL *x, REAL *v, double *limits, int z_index, int delt
 			sprintf(buf, "/PartType%d", type);
 			hdf5_grp[type] = H5Gcreate(redshiftcone, buf, 0, H5P_DEFAULT,H5P_DEFAULT);
 			write_header_attributes_in_hdf5(headergrp);
+			hid_t valid_space = H5Screate(H5S_SCALAR);
+			hid_t valid_attribute = H5Acreate2(headergrp, "StePS_ValidCount", H5T_NATIVE_INT,
+			                                    valid_space, H5P_DEFAULT, H5P_DEFAULT);
+			int valid_count = 0;
+			if(valid_space < 0 || valid_attribute < 0 ||
+			   H5Awrite(valid_attribute, H5T_NATIVE_INT, &valid_count) < 0)
+			{
+				fprintf(stderr, "Error: cannot initialize cone particle count in %s.\n", filename);
+				abort();
+			}
+			H5Aclose(valid_attribute);
+			H5Sclose(valid_space);
 			//header written.
 			//Creating dataspace for the particle positions
 			dims[0] = N;
@@ -584,11 +1173,18 @@ void write_redshift_cone(REAL *x, REAL *v, double *limits, int z_index, int delt
 			H5Sclose(dataspace_in_file);
 			H5Tclose(datatype);
 
+			H5Gclose(hdf5_grp[type]);
+			H5Gclose(headergrp);
 			H5Fclose(redshiftcone);
 			HDF5_redshiftcone_firstshell = 0;
 		}
 		//Opening the redshiftcone.hdf5 file
 		redshiftcone = H5Fopen(filename, H5F_ACC_RDWR, H5P_DEFAULT);
+		if(redshiftcone < 0)
+		{
+			fprintf(stderr, "Error: cannot open redshift cone %s.\n", filename);
+			abort();
+		}
 		if(ALL == 0)
 		{
 			for(i=0; i<N; i++)
@@ -612,7 +1208,7 @@ void write_redshift_cone(REAL *x, REAL *v, double *limits, int z_index, int delt
 					bufvec[1] = x[3*i+1]*H0_dimless;
 					bufvec[2] = x[3*i+2]*H0_dimless;
 					H5Sselect_hyperslab(dataspace_in_file, H5S_SELECT_SET, start, NULL, count, NULL);
-					H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, bufvec);
+					check_hdf5_write(H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, bufvec), filename);
 					H5Dclose(dataset);
 					H5Sclose(dataspace_memory);
 					H5Sclose(dataspace_in_file);
@@ -634,7 +1230,7 @@ void write_redshift_cone(REAL *x, REAL *v, double *limits, int z_index, int delt
 					bufvec[1] = v[3*i+1]*(REAL)UNIT_V;
 					bufvec[2] = v[3*i+2]*(REAL)UNIT_V;
 					H5Sselect_hyperslab(dataspace_in_file, H5S_SELECT_SET, start, NULL, count, NULL);
-					H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, bufvec);
+					check_hdf5_write(H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, bufvec), filename);
 					H5Dclose(dataset);
 					H5Sclose(dataspace_memory);
 					H5Sclose(dataspace_in_file);
@@ -654,7 +1250,7 @@ void write_redshift_cone(REAL *x, REAL *v, double *limits, int z_index, int delt
                                         dataspace_memory = H5Screate_simple(hdf5_rank, dims, NULL);
 					ID[0] = i;
                                         H5Sselect_hyperslab(dataspace_in_file, H5S_SELECT_SET, start, NULL, count, NULL);
-                                        H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, ID);
+                                        check_hdf5_write(H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, ID), filename);
                                         H5Dclose(dataset);
                                         H5Sclose(dataspace_memory);
                                         H5Sclose(dataspace_in_file);
@@ -674,7 +1270,7 @@ void write_redshift_cone(REAL *x, REAL *v, double *limits, int z_index, int delt
 					dataspace_memory = H5Screate_simple(hdf5_rank, dims, NULL);
 					bufscalar[0] = M[i]*H0_dimless;
 					H5Sselect_hyperslab(dataspace_in_file, H5S_SELECT_SET, start, NULL, count, NULL);
-					H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, bufscalar);
+					check_hdf5_write(H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, bufscalar), filename);
 					H5Dclose(dataset);
 					H5Sclose(dataspace_memory);
 					H5Sclose(dataspace_in_file);
@@ -694,7 +1290,7 @@ void write_redshift_cone(REAL *x, REAL *v, double *limits, int z_index, int delt
 					dataspace_memory = H5Screate_simple(hdf5_rank, dims, NULL);
 					bufscalar[0] = COMOVING_DISTANCE*H0_dimless;
 					H5Sselect_hyperslab(dataspace_in_file, H5S_SELECT_SET, start, NULL, count, NULL);
-					H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, bufscalar);
+					check_hdf5_write(H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, bufscalar), filename);
 					H5Dclose(dataset);
 					H5Sclose(dataspace_memory);
 					H5Sclose(dataspace_in_file);
@@ -714,7 +1310,7 @@ void write_redshift_cone(REAL *x, REAL *v, double *limits, int z_index, int delt
 					dataspace_memory = H5Screate_simple(hdf5_rank, dims, NULL);
 					bufscalar[0] = out_list[z_index];
 					H5Sselect_hyperslab(dataspace_in_file, H5S_SELECT_SET, start, NULL, count, NULL);
-					H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, bufscalar);
+					check_hdf5_write(H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, bufscalar), filename);
 					H5Dclose(dataset);
 					H5Sclose(dataspace_memory);
 					H5Sclose(dataspace_in_file);
@@ -759,7 +1355,7 @@ void write_redshift_cone(REAL *x, REAL *v, double *limits, int z_index, int delt
 					bufvec[1] = x[3*i+1];
  					bufvec[2] = x[3*i+2];
 					H5Sselect_hyperslab(dataspace_in_file, H5S_SELECT_SET, start, NULL, count, NULL);
-					H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, bufvec);
+					check_hdf5_write(H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, bufvec), filename);
 					H5Dclose(dataset);
 					H5Sclose(dataspace_memory);
 					H5Sclose(dataspace_in_file);
@@ -781,7 +1377,7 @@ void write_redshift_cone(REAL *x, REAL *v, double *limits, int z_index, int delt
 					bufvec[1] = v[3*i+1]*(REAL)UNIT_V;
 					bufvec[2] = v[3*i+2]*(REAL)UNIT_V;
 					H5Sselect_hyperslab(dataspace_in_file, H5S_SELECT_SET, start, NULL, count, NULL);
-					H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, bufvec);
+					check_hdf5_write(H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, bufvec), filename);
 					H5Dclose(dataset);
 					H5Sclose(dataspace_memory);
 					H5Sclose(dataspace_in_file);
@@ -801,7 +1397,7 @@ void write_redshift_cone(REAL *x, REAL *v, double *limits, int z_index, int delt
 					dataspace_memory = H5Screate_simple(hdf5_rank, dims, NULL);
 					ID[0] = i;
 					H5Sselect_hyperslab(dataspace_in_file, H5S_SELECT_SET, start, NULL, count, NULL);
-					H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, ID);
+					check_hdf5_write(H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, ID), filename);
 					H5Dclose(dataset);
 					H5Sclose(dataspace_memory);
 					H5Sclose(dataspace_in_file);
@@ -821,7 +1417,7 @@ void write_redshift_cone(REAL *x, REAL *v, double *limits, int z_index, int delt
 					dataspace_memory = H5Screate_simple(hdf5_rank, dims, NULL);
 					bufscalar[0] = M[i];
 					H5Sselect_hyperslab(dataspace_in_file, H5S_SELECT_SET, start, NULL, count, NULL);
-					H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, bufscalar);
+					check_hdf5_write(H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, bufscalar), filename);
 					H5Dclose(dataset);
 					H5Sclose(dataspace_memory);
 					H5Sclose(dataspace_in_file);
@@ -841,7 +1437,7 @@ void write_redshift_cone(REAL *x, REAL *v, double *limits, int z_index, int delt
 					dataspace_memory = H5Screate_simple(hdf5_rank, dims, NULL);
 					bufscalar[0] = COMOVING_DISTANCE;
 					H5Sselect_hyperslab(dataspace_in_file, H5S_SELECT_SET, start, NULL, count, NULL);
-					H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, bufscalar);
+					check_hdf5_write(H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, bufscalar), filename);
 					H5Dclose(dataset);
 					H5Sclose(dataspace_memory);
 					H5Sclose(dataspace_in_file);
@@ -861,7 +1457,7 @@ void write_redshift_cone(REAL *x, REAL *v, double *limits, int z_index, int delt
 					dataspace_memory = H5Screate_simple(hdf5_rank, dims, NULL);
 					bufscalar[0] = z_write;
 					H5Sselect_hyperslab(dataspace_in_file, H5S_SELECT_SET, start, NULL, count, NULL);
-					H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, bufscalar);
+					check_hdf5_write(H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, bufscalar), filename);
 					H5Dclose(dataset);
 					H5Sclose(dataspace_memory);
 					H5Sclose(dataspace_in_file);
@@ -873,7 +1469,20 @@ void write_redshift_cone(REAL *x, REAL *v, double *limits, int z_index, int delt
 				}
 			}
 		}
-		H5Fclose(redshiftcone);
+		headergrp = H5Gopen2(redshiftcone, "/Header", H5P_DEFAULT);
+		hid_t valid_attribute = headergrp >= 0 ? H5Aopen(headergrp, "StePS_ValidCount", H5P_DEFAULT) : -1;
+		if(valid_attribute < 0 || H5Awrite(valid_attribute, H5T_NATIVE_INT, &N_redshiftcone) < 0)
+		{
+			fprintf(stderr, "Error: cannot update cone particle count in %s.\n", filename);
+			abort();
+		}
+		H5Aclose(valid_attribute);
+		H5Gclose(headergrp);
+		if(H5Fclose(redshiftcone) < 0)
+		{
+			fprintf(stderr, "Error: cannot finish writing redshift cone %s.\n", filename);
+			abort();
+		}
 
 	}
 	#endif
@@ -913,7 +1522,8 @@ void write_ascii_snapshot(REAL* x, REAL *v)
 	char filename[0x400];
 	if(OUTPUT_TIME_VARIABLE == 0)
 	{
-		if(snprintf(filename, sizeof(filename), "%st%s.dat", OUT_DIR, A) < 0)
+		int length = snprintf(filename, sizeof(filename), "%st%s.dat", OUT_DIR, A);
+		if(length < 0 || length >= (int)sizeof(filename))
 		{
 			fprintf(stderr, "Error: The output file name truncated.\nAborting.\n");
 			abort();
@@ -921,29 +1531,59 @@ void write_ascii_snapshot(REAL* x, REAL *v)
 	}
 	else
 	{
-		if(snprintf(filename, sizeof(filename), "%sz%s.dat", OUT_DIR, A) < 0)
+		int length = snprintf(filename, sizeof(filename), "%sz%s.dat", OUT_DIR, A);
+		if(length < 0 || length >= (int)sizeof(filename))
 		{
 			fprintf(stderr, "Error: The output file name truncated.\nAborting.\n");
+			abort();
+		}
+	}
+	if(RESTART == 1)
+	{
+		char base[sizeof(filename)];
+		memcpy(base, filename, strlen(filename) + 1);
+		base[strlen(base) - 4] = '\0';
+		struct stat info;
+		unsigned int serial = 0;
+		while(lstat(filename, &info) == 0)
+		{
+			if(serial == UINT_MAX ||
+			   snprintf(filename, sizeof(filename), "%s_restart_%u.dat", base, ++serial) >= (int)sizeof(filename))
+			{
+				fprintf(stderr, "Error: cannot create a unique ASCII snapshot name.\n");
+				abort();
+			}
+		}
+		if(errno != ENOENT)
+		{
+			fprintf(stderr, "Error: cannot check snapshot path %s: %s\n", filename, strerror(errno));
 			abort();
 		}
 	}
 	if(COSMOLOGY == 0)
 	{
-			printf("Saving the  \"%st%s.dat\" snapshot file... \nt = %.15f", OUT_DIR, A, T);
+			printf("Saving the  \"%s\" snapshot file... \nt = %.15f", filename, T);
 	}
 	else
 	{
 		if(OUTPUT_TIME_VARIABLE == 0)
 		{
-			printf("Saving the \"%st%s.dat\" snapshot file... \nt = %.15fGy\nz = %.15f\n", OUT_DIR, A, T*UNIT_T, 1.0/a-1.0);
+			printf("Saving the \"%s\" snapshot file... \nt = %.15fGy\nz = %.15f\n", filename, T*UNIT_T, 1.0/a-1.0);
 		}
 		else
 		{
-			printf("Saving the \"%sz%s.dat\" snapshot file... \nt = %.15fGy\nz = %.15f\n", OUT_DIR, A, T*UNIT_T, 1.0/a-1.0);
+			printf("Saving the \"%s\" snapshot file... \nt = %.15fGy\nz = %.15f\n", filename, T*UNIT_T, 1.0/a-1.0);
 		}
 	}
 	FILE *coordinate_file;
-	coordinate_file = fopen(filename, "w");
+	coordinate_file = fopen(filename, RESTART == 1 ? "wx" : "w");
+	if(!coordinate_file)
+	{
+		fprintf(stderr, "Error: cannot open snapshot %s for writing.\n", filename);
+		abort();
+	}
+	fprintf(coordinate_file, "# StePS snapshot: time_internal=%.17g a=%.17g cone_count=%d particles=%d\n",
+	        T, a, snapshot_cone_count(), N);
 
 	for(i=0; i<N; i++)
 	{
@@ -964,7 +1604,12 @@ void write_ascii_snapshot(REAL* x, REAL *v)
 		fprintf(coordinate_file, "\n");
 	}
 
-	fclose(coordinate_file);
+	int write_error = ferror(coordinate_file);
+	if(fclose(coordinate_file) != 0 || write_error)
+	{
+		fprintf(stderr, "Error: cannot finish writing snapshot %s.\n", filename);
+		abort();
+	}
 }
 
 void Log_write() //Writing logfile
@@ -1207,7 +1852,7 @@ void read_hdf5_ic(char *ic_file, bool allocate_memory)
 #ifdef USE_SINGLE_PRECISION
 	if(H5Tequal(datatype, H5T_NATIVE_FLOAT))
 	{
-		H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, x);
+		check_hdf5_read(H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, x), ic_file);
 	}
 	else
 	{
@@ -1218,7 +1863,7 @@ void read_hdf5_ic(char *ic_file, bool allocate_memory)
 			fprintf(stderr, "MPI task %i: failed to allocate memory for x_buffer.\n", rank);
 			exit(-2);
 		}
-		H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer);
+		check_hdf5_read(H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer), ic_file);
 		for (int i = 0; i < 3*N; i++)
 		{
 			x[i] = (REAL) buffer[i];
@@ -1228,7 +1873,7 @@ void read_hdf5_ic(char *ic_file, bool allocate_memory)
 #else
 	if(H5Tequal(datatype, H5T_NATIVE_DOUBLE))
 	{
-		H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, x);
+		check_hdf5_read(H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, x), ic_file);
 	}
 	else
 	{
@@ -1239,7 +1884,7 @@ void read_hdf5_ic(char *ic_file, bool allocate_memory)
 			fprintf(stderr, "MPI task %i: failed to allocate memory for x_buffer.\n", rank);
 			exit(-2);
 		}
-		H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer);
+		check_hdf5_read(H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer), ic_file);
 		for (int i = 0; i < 3*N; i++)
 		{
 			x[i] = (REAL) buffer[i];
@@ -1259,7 +1904,7 @@ void read_hdf5_ic(char *ic_file, bool allocate_memory)
 #ifdef USE_SINGLE_PRECISION
 	if(H5Tequal(datatype, H5T_NATIVE_FLOAT))
 	{
-		H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, v);
+		check_hdf5_read(H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, v), ic_file);
 	}
 	else
 	{
@@ -1270,7 +1915,7 @@ void read_hdf5_ic(char *ic_file, bool allocate_memory)
 			fprintf(stderr, "MPI task %i: failed to allocate memory for v_buffer.\n", rank);
 			exit(-2);
 		}
-		H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer);
+		check_hdf5_read(H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer), ic_file);
 		for (int i = 0; i < 3*N; i++)
 		{
 			v[i] = (REAL) buffer[i];
@@ -1280,7 +1925,7 @@ void read_hdf5_ic(char *ic_file, bool allocate_memory)
 #else
 	if(H5Tequal(datatype, H5T_NATIVE_DOUBLE))
 	{
-		H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, v);
+		check_hdf5_read(H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, v), ic_file);
 	}
 	else
 	{
@@ -1291,7 +1936,7 @@ void read_hdf5_ic(char *ic_file, bool allocate_memory)
 			fprintf(stderr, "MPI task %i: failed to allocate memory for v_buffer.\n", rank);
 			exit(-2);
 		}
-		H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer);
+		check_hdf5_read(H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer), ic_file);
 		for (int i = 0; i < 3*N; i++)
 		{
 			v[i] = (REAL) buffer[i];
@@ -1377,7 +2022,7 @@ void read_hdf5_ic(char *ic_file, bool allocate_memory)
 #ifdef USE_SINGLE_PRECISION
 	if(H5Tequal(datatype, H5T_NATIVE_FLOAT))
 	{
-		H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, M);
+		check_hdf5_read(H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, M), ic_file);
 	}
 	else
 	{
@@ -1388,7 +2033,7 @@ void read_hdf5_ic(char *ic_file, bool allocate_memory)
 			fprintf(stderr, "MPI task %i: failed to allocate memory for M_buffer.\n", rank);
 			exit(-2);
 		}
-		H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer);
+		check_hdf5_read(H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer), ic_file);
 		for (int i = 0; i < N; i++)
 		{
 			M[i] = (REAL) buffer[i];
@@ -1398,7 +2043,7 @@ void read_hdf5_ic(char *ic_file, bool allocate_memory)
 #else
 	if(H5Tequal(datatype, H5T_NATIVE_DOUBLE))
 	{
-		H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, M);
+		check_hdf5_read(H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, M), ic_file);
 	}
 	else
 	{
@@ -1409,7 +2054,7 @@ void read_hdf5_ic(char *ic_file, bool allocate_memory)
 			fprintf(stderr, "MPI task %i: failed to allocate memory for M_buffer.\n", rank);
 			exit(-2);
 		}
-		H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer);
+		check_hdf5_read(H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer), ic_file);
 		for (int i = 0; i < N; i++)
 		{
 			M[i] = (REAL) buffer[i];
@@ -1451,7 +2096,7 @@ void read_hdf5_ic(char *ic_file, bool allocate_memory)
 #ifdef USE_SINGLE_PRECISION
 		if(H5Tequal(datatype, H5T_NATIVE_FLOAT))
 		{
-			H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, PDS_Q);
+			check_hdf5_read(H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, PDS_Q), ic_file);
 		}
 		else
 		{
@@ -1462,14 +2107,14 @@ void read_hdf5_ic(char *ic_file, bool allocate_memory)
 				fprintf(stderr, "MPI task %i: failed to allocate PDS_Q buffer.\n", rank);
 				exit(-2);
 			}
-			H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, qbuffer);
+			check_hdf5_read(H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, qbuffer), ic_file);
 			for(int i = 0; i < 4*N; i++) PDS_Q[i] = (REAL)qbuffer[i];
 			free(qbuffer);
 		}
 #else
 		if(H5Tequal(datatype, H5T_NATIVE_DOUBLE))
 		{
-			H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, PDS_Q);
+			check_hdf5_read(H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, PDS_Q), ic_file);
 		}
 		else
 		{
@@ -1480,7 +2125,7 @@ void read_hdf5_ic(char *ic_file, bool allocate_memory)
 				fprintf(stderr, "MPI task %i: failed to allocate PDS_Q buffer.\n", rank);
 				exit(-2);
 			}
-			H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, qbuffer);
+			check_hdf5_read(H5Dread(dataset, datatype, H5S_ALL, H5S_ALL, H5P_DEFAULT, qbuffer), ic_file);
 			for(int i = 0; i < 4*N; i++) PDS_Q[i] = (REAL)qbuffer[i];
 			free(qbuffer);
 		}
@@ -1530,7 +2175,8 @@ void write_hdf5_snapshot(REAL* x, REAL *v, REAL *M, bool save_accelerations, REA
 	char filename[0x400];
 	if(IC_file)
 	{
-		if(snprintf(filename, sizeof(filename), "%sinitial_conditions_%04d.hdf5", OUT_DIR, N_saved_ics)<0)
+		int length = snprintf(filename, sizeof(filename), "%sinitial_conditions_%04d.hdf5", OUT_DIR, N_saved_ics);
+		if(length < 0 || length >= (int)sizeof(filename))
 		{
 			fprintf(stderr, "Error: The output file name truncated.\nAborting.\n");
 			abort();
@@ -1539,7 +2185,8 @@ void write_hdf5_snapshot(REAL* x, REAL *v, REAL *M, bool save_accelerations, REA
 	}
 	else
 	{
-		if(snprintf(filename, sizeof(filename), "%ssnapshot_%04d.hdf5", OUT_DIR, N_snapshot)<0)
+		int length = snprintf(filename, sizeof(filename), "%ssnapshot_%04u.hdf5", OUT_DIR, N_snapshot);
+		if(length < 0 || length >= (int)sizeof(filename))
 		{
 			fprintf(stderr, "Error: The output file name truncated.\nAborting.\n");
 			abort();
@@ -1562,7 +2209,13 @@ void write_hdf5_snapshot(REAL* x, REAL *v, REAL *M, bool save_accelerations, REA
 	hid_t datatype = 0;
 	hid_t dataspace_memory;
 	hsize_t dims[2], count[2], start[2];
-	snapshot = H5Fcreate(filename, H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+	snapshot = H5Fcreate(filename, RESTART == 1 && !IC_file ? H5F_ACC_EXCL : H5F_ACC_TRUNC,
+	                     H5P_DEFAULT, H5P_DEFAULT);
+	if(snapshot < 0)
+	{
+		fprintf(stderr, "Error: cannot create snapshot %s.\n", filename);
+		abort();
+	}
 	//Output file created. Creating the header group, and write the header into the file
 	headergrp = H5Gcreate(snapshot, "/Header", 0, H5P_DEFAULT,H5P_DEFAULT);
 	//This code only uses DM particles, so type=1 (we do this for gadget compatibility)
@@ -1570,6 +2223,28 @@ void write_hdf5_snapshot(REAL* x, REAL *v, REAL *M, bool save_accelerations, REA
 	sprintf(buf, "/PartType%d", type);
 	hdf5_grp[type] = H5Gcreate(snapshot, buf, 0, H5P_DEFAULT,H5P_DEFAULT);
 	write_header_attributes_in_hdf5(headergrp);
+	if(!IC_file)
+	{
+		hid_t scalar = H5Screate(H5S_SCALAR);
+		hid_t attribute = H5Acreate2(headergrp, "StePS_TimeInternal", H5T_NATIVE_DOUBLE,
+		                             scalar, H5P_DEFAULT, H5P_DEFAULT);
+		if(scalar < 0 || attribute < 0 || H5Awrite(attribute, H5T_NATIVE_DOUBLE, &T) < 0)
+		{
+			fprintf(stderr, "Error: cannot write restart time to %s.\n", filename);
+			abort();
+		}
+		H5Aclose(attribute);
+		int cone_count = snapshot_cone_count();
+		attribute = H5Acreate2(headergrp, "StePS_ConeCount", H5T_NATIVE_INT,
+		                       scalar, H5P_DEFAULT, H5P_DEFAULT);
+		if(attribute < 0 || H5Awrite(attribute, H5T_NATIVE_INT, &cone_count) < 0)
+		{
+			fprintf(stderr, "Error: cannot write restart cone count to %s.\n", filename);
+			abort();
+		}
+		H5Aclose(attribute);
+		H5Sclose(scalar);
+	}
 	//header written.
 
 	//Writing out the particle positions
@@ -1595,13 +2270,13 @@ void write_hdf5_snapshot(REAL* x, REAL *v, REAL *M, bool save_accelerations, REA
 		REAL H0_dimless = H0*UNIT_V/100.0;
 		for(i=0;i<3*N;i++)
 			x[i] *= H0_dimless;
-		H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, x);
+		check_hdf5_write(H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, x), filename);
 		for(i=0;i<3*N;i++)
 			x[i] /= H0_dimless;
 	}
 	else
 	{
-		H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, x);
+		check_hdf5_write(H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, x), filename);
 	}
 	H5Sclose(dataspace_memory);
 	H5Dclose(dataset);
@@ -1634,7 +2309,7 @@ void write_hdf5_snapshot(REAL* x, REAL *v, REAL *M, bool save_accelerations, REA
 	}
 	for(i=0;i<3*N;i++)
 			Velocity_buf[i] = v[i]*(REAL)sqrt(a)*(REAL)UNIT_V; //km/s * sqrt(a) output
-	H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, Velocity_buf);
+	check_hdf5_write(H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, Velocity_buf), filename);
 	H5Sclose(dataspace_memory);
 	H5Dclose(dataset);
 	H5Sclose(dataspace_in_file);
@@ -1662,7 +2337,7 @@ void write_hdf5_snapshot(REAL* x, REAL *v, REAL *M, bool save_accelerations, REA
 	}
 	for(i=0;i<N;i++)
 		ID[i] = i;
-	H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, ID);
+	check_hdf5_write(H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, ID), filename);
 	H5Sclose(dataspace_memory);
 	H5Dclose(dataset);
 	H5Sclose(dataspace_in_file);
@@ -1691,13 +2366,13 @@ void write_hdf5_snapshot(REAL* x, REAL *v, REAL *M, bool save_accelerations, REA
 		REAL H0_dimless = H0*UNIT_V/100.0;
 		for(i=0;i<N;i++)
 			M[i] *= H0_dimless;
-		H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, M);
+		check_hdf5_write(H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, M), filename);
 		for(i=0;i<N;i++)
 			M[i] /= H0_dimless;
 	}
 	else
 	{
-  	H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, M);
+		check_hdf5_write(H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, M), filename);
 	}
   H5Sclose(dataspace_memory);
   H5Dclose(dataset);
@@ -1732,7 +2407,7 @@ void write_hdf5_snapshot(REAL* x, REAL *v, REAL *M, bool save_accelerations, REA
 		}
 		for(i=0;i<3*N;i++)
 				Acceleration_buf[i] = F[i]; //in internal code units, output in the same units
-		H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, Acceleration_buf);
+		check_hdf5_write(H5Dwrite(dataset, datatype, dataspace_memory, dataspace_in_file, H5P_DEFAULT, Acceleration_buf), filename);
 		H5Sclose(dataspace_memory);
 		H5Dclose(dataset);
 		H5Sclose(dataspace_in_file);
@@ -1741,7 +2416,11 @@ void write_hdf5_snapshot(REAL* x, REAL *v, REAL *M, bool save_accelerations, REA
 
 	H5Gclose(hdf5_grp[1]);
 	H5Gclose(headergrp);
-	H5Fclose(snapshot);
+	if(H5Fclose(snapshot) < 0)
+	{
+		fprintf(stderr, "Error: cannot finish writing snapshot %s.\n", filename);
+		abort();
+	}
 	if(IC_file)
 	{
 		N_saved_ics++;
@@ -2769,6 +3448,25 @@ int load_IC(char *IC_FILE, int IC_FORMAT)
 		}
 		N = measure_N_part_from_ascii_snapshot(IC_FILE);
 		FILE *ic_file = fopen(IC_FILE, "r");
+		if(!ic_file)
+		{
+			fprintf(stderr, "Error: cannot open ASCII IC file %s.\n", IC_FILE);
+			return -1;
+		}
+		if(fgetc(ic_file) == '#')
+		{
+			char header[1024];
+			rewind(ic_file);
+			if(!fgets(header, sizeof(header), ic_file) || strncmp(header, "# StePS snapshot:", 16) != 0)
+			{
+				fprintf(stderr, "Error: unsupported ASCII IC header in %s.\n", IC_FILE);
+				fclose(ic_file);
+				return -1;
+			}
+			--N;
+		}
+		else
+			rewind(ic_file);
 		read_ascii_ic(ic_file, N, Allocate_memory);
 		Allocate_memory = false; //Now the memory is already allocated for the particle data arrays.
 	}

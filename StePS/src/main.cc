@@ -20,6 +20,7 @@
 #include <omp.h>
 #include <time.h>
 #include <algorithm>
+#include <climits>
 #include <unistd.h>
 #include <cstring>
 #include "mpi.h"
@@ -86,6 +87,10 @@ double *out_list; //Output redshits
 double *r_bin_limits; //bin limints in Dc for redshift cone simulations
 int out_list_size; //Number of output redshits
 unsigned int N_snapshot; //number of written out snapshots
+int RESTART;
+double restart_time;
+bool restart_has_time;
+long long restart_cone_count;
 bool save_accelerations = false; //bool variable to decide whether to save accelerations, only true if SAVE_ACCELERATIONS is defined
 
 //timing and workload-balance variables
@@ -167,6 +172,9 @@ double delta_a;
 
 // function declarations
 void read_param(FILE *param_file);
+int prepare_restart();
+int restore_restart_cone();
+bool restart_finite(double value);
 void step(REAL* x, REAL* v, REAL* F);
 void calculate_softening_length(REAL *SOFT_LENGTH, REAL *M, int N);
 void forces(REAL* x, REAL* F, int ID_min, int ID_max);
@@ -213,6 +221,7 @@ void set_REAL_array_to_zero(REAL *array, int N);
 int file_exist(char *file_name);
 int dir_exist(char *dir_name);
 int load_IC(char *IC_FILE, int IC_FORMAT);
+int select_restart_output_time(double time, double scale, int *index, double *next, REAL *interval);
 #if defined(USE_BH) && !defined(PERIODIC) && !defined(POINCARE_DODECAHEDRAL)
 bool load_radial_bh_table(const char *path, int *particle_count);
 bool save_radial_bh_table(const char *path, int particle_count);
@@ -231,6 +240,87 @@ void write_header_attributes_in_hdf5(hid_t handle);
 #if COSMOPARAM==-1
 void read_expansion_history(char* filename);
 #endif
+
+int select_restart_output_time(double time, double scale, int *index, double *next, REAL *interval)
+{
+	double end = COSMOLOGY == 1 && COMOVING_INTEGRATION == 0 ? a_max / UNIT_T : a_max;
+	if(!restart_finite(end) || !restart_finite(time) || !restart_finite(scale) || scale <= 0)
+	{
+		fprintf(stderr, "Error: invalid restart time, scale factor, or simulation end.\n");
+		return -1;
+	}
+	if((COSMOLOGY == 1 && COMOVING_INTEGRATION == 1 ? scale : time) >= end)
+	{
+		fprintf(stderr, "Error: restart snapshot is already at or beyond the simulation end.\n");
+		return -1;
+	}
+	if(REDSHIFT_CONE == 1 && (HAVE_OUT_LIST == 0 || OUTPUT_TIME_VARIABLE != 1))
+	{
+		fprintf(stderr, "Error: redshift-cone restart requires a redshift output list.\n");
+		return -1;
+	}
+	double current = OUTPUT_TIME_VARIABLE == 1 ? 1.0 / scale - 1.0 : time;
+	if(HAVE_OUT_LIST == 1)
+	{
+		int length = out_list_size + (OUTPUT_TIME_VARIABLE == 1 ? 1 : 0);
+		*index = 0;
+		while(*index < length &&
+		      (OUTPUT_TIME_VARIABLE == 1 ? out_list[*index] >= current : out_list[*index] <= current))
+			++*index;
+		if(*index >= length)
+		{
+			if(OUTPUT_TIME_VARIABLE == 1)
+			{
+				fprintf(stderr, "Error: no output redshift remains after the restart snapshot.\n");
+				return -1;
+			}
+			*next = end;
+		}
+		else
+			*next = out_list[*index];
+	}
+	else
+	{
+		double spacing = OUTPUT_TIME_VARIABLE == 0 && COSMOLOGY == 1 ? H_OUT / UNIT_T : H_OUT;
+		if(!restart_finite(spacing) || !(spacing > 0))
+		{
+			fprintf(stderr, "Error: restart requires a positive output interval.\n");
+			return -1;
+		}
+		*interval = (REAL)spacing;
+		spacing = *interval;
+		if(!restart_finite(spacing) || !(spacing > 0))
+		{
+			fprintf(stderr, "Error: restart output interval is not representable.\n");
+			return -1;
+		}
+		double first = COSMOLOGY == 0 ? spacing :
+		               (OUTPUT_TIME_VARIABLE == 0 ? FIRST_T_OUT / UNIT_T : FIRST_T_OUT);
+		if(!restart_finite(first))
+		{
+			fprintf(stderr, "Error: invalid first output time for restart.\n");
+			return -1;
+		}
+		if(OUTPUT_TIME_VARIABLE == 1)
+		{
+			double steps = first >= current ? floor((first - current) / spacing) + 1 : 0;
+			*next = first - steps * spacing;
+			if(*next >= current) *next -= spacing;
+		}
+		else
+		{
+			double steps = first <= current ? floor((current - first) / spacing) + 1 : 0;
+			*next = first + steps * spacing;
+			if(*next <= current) *next += spacing;
+		}
+	}
+	if(!restart_finite(*next))
+	{
+		fprintf(stderr, "Error: invalid next output time for restart.\n");
+		return -1;
+	}
+	return 0;
+}
 
 int main(int argc, char *argv[])
 {
@@ -411,6 +501,7 @@ int main(int argc, char *argv[])
 	#endif
 	int i,j;
 	int CONE_ALL=0;
+	t = 0;
 	Allocate_memory = true; //Before loading the first snapshot, memory will be allocated for the particle data arrays.
 	N_snapshot = 0; //The snapshot start number is 0 by default
 	TIME_LIMIT_IN_MINS = 0; //There is no wall-clock time limit by default
@@ -448,15 +539,41 @@ int main(int argc, char *argv[])
 		}
 		FILE *param_file;
 		param_file = fopen(argv[1], "r");
+		if(!param_file)
+		{
+			fprintf(stderr, "Error: cannot open parameter file %s.\n", argv[1]);
+			MPI_Abort(MPI_COMM_WORLD, 1);
+		}
 		read_param(param_file);
+		if(RESTART == -2)
+		{
+			fprintf(stderr, "Error: the requested OUTPUT_FORMAT is unavailable for restart.\n");
+			MPI_Abort(MPI_COMM_WORLD, 1);
+		}
+		if(RESTART != 0 && RESTART != 1)
+		{
+			fprintf(stderr, "Error: RESTART must be 0 or 1.\n");
+			MPI_Abort(MPI_COMM_WORLD, 1);
+		}
 		if(dir_exist(OUT_DIR) == 0)
 		{
 			fprintf(stderr, "Error: The %s output directory does not exist!\nExiting.\n",OUT_DIR);
-			return (-1);
+			MPI_Abort(MPI_COMM_WORLD, 1);
 		}
+		#if defined(PERIODIC) || defined(PERIODIC_Z) || defined(POINCARE_DODECAHEDRAL)
+		if(RESTART == 1 && REDSHIFT_CONE == 1)
+		{
+			fprintf(stderr, "Error: redshift-cone restart requires an R^3 build.\n");
+			MPI_Abort(MPI_COMM_WORLD, 1);
+		}
+		#endif
+		if(RESTART == 1 && prepare_restart() != 0)
+			MPI_Abort(MPI_COMM_WORLD, 1);
 	}
 	fflush(stdout);
 	BCAST_global_parameters();
+	if(RESTART == 1)
+		MPI_Bcast(&t, 1, MPI_INT, 0, MPI_COMM_WORLD);
 	// Warn if IS_PERIODIC in the parameter file is inconsistent with the compiled topology.
 	// IS_PERIODIC > 0 in a non-periodic binary, or IS_PERIODIC == 0 in a periodic binary,
 	// will silently use the wrong force kernel.
@@ -1486,6 +1603,11 @@ int main(int argc, char *argv[])
 				v[3*i+2] = v[3*i+2]/UNIT_V;
 			}
 		}
+		else if(RESTART == 1 && COSMOLOGY == 0)
+		{
+			for(i=0;i<3*N;i++)
+				v[i] /= UNIT_V;
+		}
 		//Calculating the particle ranges for each MPI thread, and the number of particles in each thread 
 		//Initially, the particles are distributed evenly among the threads, but this will be re-distributed later based on the workload balance of the threads
 		N_mpi_thread = (N/numtasks) + (N%numtasks);
@@ -1810,8 +1932,14 @@ int main(int argc, char *argv[])
 		{
 			printf("a_start=%.9f\tz=%.9f\n", a, 1/a-1);
 		}
-		T = friedmann_solver_start(1,0,h_min*0.05,a_start);
-		if(HAVE_OUT_LIST == 0)
+		T = RESTART == 1 && restart_has_time ? restart_time :
+		    friedmann_solver_start(1,0,h_min*0.05,a_start);
+		if(RESTART == 1)
+		{
+			if(select_restart_output_time(T, a, &out_z_index, &t_next, &Delta_T_out) != 0)
+				MPI_Abort(MPI_COMM_WORLD, 1);
+		}
+		else if(HAVE_OUT_LIST == 0)
 		{
 			if(OUTPUT_TIME_VARIABLE==0)
 			{
@@ -1893,7 +2021,7 @@ int main(int argc, char *argv[])
 		if(COMOVING_INTEGRATION == 0)
 		{
 			Hubble_param = 0;
-			a_tmp = 0;
+			a_tmp = RESTART == 1 ? T : 0;
 			a_max = a_max/UNIT_T;
 			a = 1;
 			printf("Initial time:\tt_start = %.10f Gy\nMaximal time:\tt_max   = %.8f Gy\n\n", T*UNIT_T, a_max*UNIT_T);
@@ -1903,11 +2031,16 @@ int main(int argc, char *argv[])
 	{
 		a = 1;
 		Hubble_param = 0;
-		T = 0.0; //If we do not running cosmological simulations, the initial time will be 0.
+		T = RESTART == 1 ? restart_time : 0.0;
 		printf("t_start = %f\tt_max = %f\n", T, a_max);
-		a_tmp = 0;
+		a_tmp = RESTART == 1 ? T : 0;
 		Delta_T_out = H_OUT;
-		if(HAVE_OUT_LIST==0)
+		if(RESTART == 1)
+		{
+			if(select_restart_output_time(T, a, &out_z_index, &t_next, &Delta_T_out) != 0)
+				MPI_Abort(MPI_COMM_WORLD, 1);
+		}
+		else if(HAVE_OUT_LIST==0)
 		{
 			t_next = T+Delta_T_out;
 		}
@@ -1927,9 +2060,16 @@ int main(int argc, char *argv[])
 		}
 	}
 	}
+	if(rank == 0 && RESTART == 1 && REDSHIFT_CONE == 1 && restore_restart_cone() != 0)
+		MPI_Abort(MPI_COMM_WORLD, 1);
 	//Bcasting the initial time and other variables
 	MPI_Bcast(&t_next,1,MPI_DOUBLE,0,MPI_COMM_WORLD);
 	MPI_Bcast(&T,1,MPI_DOUBLE,0,MPI_COMM_WORLD);
+	if(RESTART == 1)
+	{
+		MPI_Bcast(&a_max,1,MPI_DOUBLE,0,MPI_COMM_WORLD);
+		MPI_Bcast(&a_tmp,1,MPI_DOUBLE,0,MPI_COMM_WORLD);
+	}
 	double SIM_omp_start_time;
 	//Timing
 	SIM_omp_start_time = omp_get_wtime();
@@ -2046,7 +2186,7 @@ int main(int argc, char *argv[])
 	//Force vectors are collected. If SAVE_ACCELERATIONS is defined, we save the the IC with the calculated forces as a HDF5 snapshot. This can be used to compare the forces with other codes.
 	#ifdef SAVE_ACCELERATIONS
 	#ifdef HAVE_HDF5
-	if(rank == 0)
+	if(rank == 0 && RESTART == 0)
 	{
 		printf("Saving the initial conditions with the calculated forces as a HDF5 snapshot for acceleration comparison...\n");
 		write_hdf5_snapshot(x, v, M, true, F, true);
@@ -2094,8 +2234,14 @@ int main(int argc, char *argv[])
 	T_prev = T;
 	Hubble_param_prev = Hubble_param;
 	//Main loop
-	for(t=0; a_tmp<a_max; t++)
+	for(; a_tmp<a_max; t++)
 	{
+		if(t == INT_MAX)
+		{
+			if(rank == 0)
+				fprintf(stderr, "Error: timestep number exceeds the supported range.\n");
+			MPI_Abort(MPI_COMM_WORLD, 1);
+		}
 		if(rank == 0)
 		{
 			printf("\n\n------------------------------------------------------------------------------------------------\n");
@@ -2198,7 +2344,10 @@ int main(int argc, char *argv[])
 								write_hdf5_snapshot(x, v, M, save_accelerations, F, false);
 							#endif
 							out_z_index += delta_z_index;
-							t_next = out_list[out_z_index];
+							if(RESTART == 1 && out_z_index > out_list_size)
+								t_next = -HUGE_VAL;
+							else
+								t_next = out_list[out_z_index];
 						}
 						else
 						{
@@ -2228,7 +2377,13 @@ int main(int argc, char *argv[])
 							else
 							{
 								out_z_index += delta_z_index;
-								t_next = out_list[out_z_index];
+								if(RESTART == 1 && out_z_index >= out_list_size)
+								{
+									CONE_ALL = 1;
+									t_next = 0.0;
+								}
+								else
+									t_next = out_list[out_z_index];
 							}
 							if(MIN_REDSHIFT>t_next && CONE_ALL != 1)
 							{
@@ -2250,7 +2405,10 @@ int main(int argc, char *argv[])
 							write_hdf5_snapshot(x, v, M, save_accelerations, F, false);
 						#endif
 						out_z_index += delta_z_index;
-						t_next = out_list[out_z_index];
+						if(RESTART == 1 && out_z_index >= out_list_size)
+							t_next = HUGE_VAL;
+						else
+							t_next = out_list[out_z_index];
 						if(COSMOLOGY == 1)
 						{
 							printf("t = %f Gy\n\th=%f Gy\n", T*UNIT_T, h*UNIT_T);
@@ -2283,6 +2441,7 @@ int main(int argc, char *argv[])
 		{
 			if(rank == 0)
 				printf("\nFatal error has been detected in the force calculation.\n Exiting...\n");
+			++t;
 			break;
 		}
 		if( TIME_LIMIT_IN_MINS != 0 && (omp_get_wtime()-SIM_omp_start_time)/60.0 >= TIME_LIMIT_IN_MINS)
@@ -2299,6 +2458,7 @@ int main(int argc, char *argv[])
 				#endif
 				printf("...done.\n");
 			}
+			++t;
 			break;
 		}
 		MPI_Bcast(&a_tmp,1,MPI_DOUBLE,0,MPI_COMM_WORLD);

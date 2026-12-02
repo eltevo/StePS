@@ -31,3 +31,4 @@ STEP_MAX                0.03125
 PARTICLE_RADII          10.0
 FIRST_T_OUT             1.0
 H_OUT                   1.0
+RESTART                 0

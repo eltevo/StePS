@@ -69,6 +69,10 @@ extern double *out_list; //Output redshits
 extern double *r_bin_limits; //bin limints in Dc for redshift cone simulations
 extern int out_list_size; //Number of output redshits
 extern unsigned int N_snapshot; //number of written out snapshots
+extern int RESTART;
+extern double restart_time;
+extern bool restart_has_time;
+extern long long restart_cone_count;
 extern bool ForceError; //true, if any errors encountered over the force calculation
 extern bool* IN_CONE;
 

@@ -4,15 +4,18 @@ All notable changes to the StePS simulation code is documented in this file.
 ## [v3.0.0.0] - TBA
 
 ### Added
+- Added Poincare-Dodecahedral Space (PDS or S^3/I8) topology.
 - Implemented NGP and CIC Ewald interpolation in T^3 spaces (GPU mode). 
 - Added CUDA implementation of the Barnes-Hut force calculation for all available topologies.
 - Implemented radial BH correction look-up table I/O.
+- RESTART option added to the parameter files
 - Added C2-Wendland softening option (Wendland, 1995).
 
 ### Changed
 - Octree build time is now measured and printed during the simulation.
 - CUDA force kernels use 128 threads per block for direct summation and 256 for Barnes-Hut.
 - T^3 Ewald interpolation choices use the same NGP, CIC, or three-point TSC scheme on both CPU and GPU.
+- Extended ASCII and HDF5 snapshot header information
 
 ### Fixed
 - For T^3, the Ewald table is sampled at cell centers.
