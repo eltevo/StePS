@@ -278,7 +278,7 @@ def Load_params_from_gadget_snap(FILENAME):
     }
 
 
-def writeHDF5snapshot(dataarray, outputfilename, Linearsize, Redshift, OmegaM, OmegaL, HubbleParam, precision):
+def writeHDF5snapshot(dataarray, outputfilename, Linearsize, Redshift, OmegaM, OmegaL, HubbleParam, precision, Rsim=0.0):
     '''
     Function for writing out IC in hdf5 format.
     Parameters:
@@ -311,6 +311,7 @@ def writeHDF5snapshot(dataarray, outputfilename, Linearsize, Redshift, OmegaM, O
     header_group.attrs['Time'] = np.double(1.0/(Redshift+1))
     header_group.attrs['Redshift'] = np.double(Redshift)
     header_group.attrs['BoxSize'] = np.double(Linearsize)
+    header_group.attrs['SimulationRadius'] = np.double(Rsim)
     header_group.attrs['NumFilesPerSnapshot'] = int(1)
     header_group.attrs['Omega0'] = np.double(OmegaM)
     header_group.attrs['OmegaLambda'] = np.double(OmegaL)

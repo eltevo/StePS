@@ -68,6 +68,7 @@ Redshift = 1.0 / SCALE_FACTOR - 1.0
 OmegaM = HDF5_snapshot['/Header'].attrs['Omega0']
 OmegaL = HDF5_snapshot['/Header'].attrs['OmegaLambda']
 HubbleParam = HDF5_snapshot['/Header'].attrs['HubbleParam']
+Rsim = HDF5_snapshot['/Header'].attrs['SimulationRadius']
 print("Parameters of the loaded snapshot:")
 print("\tNumber of particles: %i" % N)
 print("\tScale factor: %f" % SCALE_FACTOR)
@@ -92,4 +93,4 @@ for i in range(0,z_repetition_factor):
     dataarray[N*(i):N*(i+1), 2] += Lbox * i  #shifting the repeated images in the z direction
     dataarray[N*(i):N*(i+1), 3:6] = HDF5_snapshot['/PartType1/Velocities'][:]
     dataarray[N*(i):N*(i+1), 6] = HDF5_snapshot['/PartType1/Masses'][:]
-writeHDF5snapshot(dataarray, str(sys.argv[2]), z_repetition_factor*Lbox, Redshift, OmegaM, OmegaL, HubbleParam, precision)
+writeHDF5snapshot(dataarray, str(sys.argv[2]), z_repetition_factor*Lbox, Redshift, OmegaM, OmegaL, HubbleParam, precision, Rsim=Rsim)
