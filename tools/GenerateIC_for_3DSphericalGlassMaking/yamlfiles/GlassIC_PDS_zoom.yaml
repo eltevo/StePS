@@ -24,7 +24,7 @@ zoom_glass:
   NSHELL: 12288                  # Fixed number of particles per shell; also sets the exterior mass.
   constant_resolution_radius_mpc: 100.0  # Geodesic radius in Mpc, "auto", or 0 to disable the central region.
   constant_resolution_max_mass_ratio: 1.01  # Auto: maximum outer/inner adjacent particle-mass ratio.
-  # These values imply roughly 282 million particles and >8 GiB for positions/masses alone.
+  # These values imply roughly 21 million particles and >1 GiB for positions/masses alone.
   # Reduce NSHELL for a smaller test. GetMassResolution.py reports the count without allocating the load.
   angular_sampler: random        # Random S^3-volume-uniform positions within each shell.
   minimum_buffer_shells: 2       # Required number of full shells in the constant-resolution buffer.

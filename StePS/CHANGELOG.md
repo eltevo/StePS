@@ -4,7 +4,7 @@ All notable changes to the StePS simulation code is documented in this file.
 ## [v3.0.0.0] - TBA
 
 ### Added
-- Added Poincare-Dodecahedral Space (PDS or S^3/I8) topology.
+- Added Poincare-Dodecahedral Space (PDS or S^3/I*) topology.
 - Implemented NGP and CIC Ewald interpolation in T^3 spaces (GPU mode). 
 - Added CUDA implementation of the Barnes-Hut force calculation for all available topologies.
 - Implemented radial BH correction look-up table I/O.
@@ -44,14 +44,6 @@ All notable changes to the StePS simulation code is documented in this file.
 - Actual state saved as a snapshot if the simulation wall-clock time limit reached.
 - Mass density is checked both $T^3$, $S^1 \times \mathbb{R}^2$, and $\mathbb{R}^3$ simulations, in the case of cosmological runs.
 - Increased accuracy for mass density check in cosmological simulations
-
-### Fixed
-- Fixed gadget2 binary loading
-- Fixed output list loading bug on newer libc libraries.
-
-### Fixed
-- Fixed gadget2 binary loading
-- Fixed output list loading bug on newer libc libraries.
 
 ### Fixed
 - Fixed gadget2 binary loading

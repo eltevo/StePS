@@ -1,0 +1,27 @@
+# Run from tools/GenerateIC_for_3DSphericalGlassMaking after generating the input.
+input:
+  snapshot: "./GlassIC_PDS_random_N500k_R620.hdf5"
+  generator_parameters: "yamlfiles/GlassIC_PDS_N500k.yaml"
+output:
+  snapshot: "./GlassIC_PDS_random_N500k_R610_relaxed.hdf5"
+geometry:
+  type: "PDS"
+compute:
+  device: "gpu"
+optimizer:
+  iterations: 100
+  # For coarse loads, timestep_scale: min_spacing can improve convergence.
+  # It changes the trajectory and may require more neighbour-list rebuilds.
+neighbor_search:
+  skin: 0.1
+  max_pairs: 10000000
+  workers: 4
+checkpoint:
+  enabled: true
+  interval_iterations: 10
+  path: "./GlassIC_PDS_random_N500k_R620_relax_checkpoint.hdf5"
+# GPU PDS reuses the neighbour list while its skin remains valid.
+# workers controls CPU search threads.
+# Experimental GPU optimizer: set compute.device to gpu.
+# Preprocessing and final diagnostics still run on the CPU.
+# Use a fresh checkpoint after updating the relaxation code.

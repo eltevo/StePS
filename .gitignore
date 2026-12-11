@@ -11,6 +11,10 @@ StePS/build*/
 # Ignore the Makefile since it is platform-dependent
 StePS/Makefile
 
+# Ignore test directories and files since they are large and not needed for normal use
+StePS/tests/
+tools/*/test_*
+
 # Ignore glio since it is a different repository
 tools/Utils/glio/
 

@@ -1,0 +1,24 @@
+# Run from tools/GenerateIC_for_3DSphericalGlassMaking after generating the input.
+input:
+  snapshot: "./GlassIC_Nr600_Nhp32_D1370_const_omega.hdf5"
+  generator_parameters: "yamlfiles/GlassIC_Nr600_Nhp32_D1370_cons_omega.yaml"
+output:
+  snapshot: "./GlassIC_Nr600_Nhp32_D1370_const_omega_relaxed.hdf5"
+geometry:
+  type: "R3"
+compute:
+  device: "gpu"
+optimizer:
+  iterations: 100
+neighbor_search:
+  backend: "auto"
+  skin: 0.1
+  max_pairs: 10000000
+  max_temp_bytes: 4294967296
+radial_profile:
+  minimum_particles_per_bin: 200
+checkpoint:
+  enabled: true
+  interval_iterations: 10
+  path: "./GlassIC_Nr600_Nhp32_D1370_relax_checkpoint.hdf5"
+# GPU acceleration is experimental; large runs are not yet benchmarked.

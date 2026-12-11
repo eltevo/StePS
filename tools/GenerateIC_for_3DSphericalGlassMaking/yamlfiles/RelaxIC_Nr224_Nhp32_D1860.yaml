@@ -1,0 +1,30 @@
+# Run from tools/GenerateIC_for_3DSphericalGlassMaking after generating the input.
+input:
+  snapshot: "./GlassIC_Nr224_Nhp32_D1860.hdf5"
+  generator_parameters: "yamlfiles/GlassIC_Nr224_Nhp32_D1860.yaml"
+output:
+  snapshot: "./GlassIC_Nr224_Nhp32_D1860_relaxed.hdf5"
+geometry:
+  type: "R3"
+compute:
+  device: "cpu"
+  precision: "float64"  # use "float32" for experimental single precision
+optimizer:
+  iterations: 100
+neighbor_search:
+  backend: "auto"
+  skin: 0.1
+  max_pairs: 50000000
+radial_profile:
+  minimum_particles_per_bin: 200
+checkpoint:
+  enabled: true
+  interval_iterations: 10
+  path: "./GlassIC_Nr224_Nhp32_D1860_relax_checkpoint.hdf5"
+# Select cpu or gpu above; the neighbour backend is chosen automatically.
+# GPU relaxation is experimental. A one-iteration CLI run on this input
+# used approximately 648 MiB (sampled) with XLA_PYTHON_CLIENT_PREALLOCATE=false;
+# this does not establish convergence or scientific acceptance.
+# CPU neighbour search may be slow for large loads.
+# This input used about 23 million candidate pairs in an initial CPU iteration.
+# Pair limits may need tuning; exceeding them fails rather than truncating neighbours.
