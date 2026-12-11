@@ -149,30 +149,33 @@ PDS simulations use the same `.param` format as other StePS modes.  The key para
 | `Omega_lambda` | Cosmological constant | 0.6889 |
 | `Omega_r` | Radiation density | 0.0 |
 | `HubbleConstant` | H₀ in km s⁻¹ Mpc⁻¹ | 67.66 |
-| `PDS_R_CURV` | Curvature radius of S³ in Mpc | 3100.0 |
-| `L_BOX` | Not used in PDS mode; set equal to 2×PDS_R_CURV | 6200.0 |
-| `R_SIM` | Simulation radius (= inscribed radius of dodecahedron ≈ 0.31 R_curv) | 960.0 |
-| `PARTICLE_RADII` | Plummer softening length in Mpc | (from IC generator) |
+| `PDS_R_CURV` | Curvature radius of S³, in Mpc or Mpc/h according to `H_INDEPENDENT_UNITS` | 3100.0 |
+| `L_BOX` | Not used for PDS geometry or forces; retained in output metadata | 6200.0 |
+| `R_SIM` | Not used for PDS geometry or forces; retained in output metadata | 960.0 |
+| `PARTICLE_RADII` | Plummer softening length in Mpc or Mpc/h according to `H_INDEPENDENT_UNITS` | (from IC generator) |
 | `ACC_PARAM` | Relative force accuracy parameter | 0.005 |
 | `STEP_MIN` | Minimum time step | 0.00002 |
 | `STEP_MAX` | Maximum time step | 0.03125 |
 
 ### Setting PDS_R_CURV
 
-The curvature radius R is set from the cosmological constraint that the volume of S³/I* equals
-the observed universe volume.  For the Luminet et al. (2003) best-fit:
+For a PDS geometry consistent with a closed FLRW background, the curvature
+radius R is related to the curvature density parameter by:
 
 ```
-Ω_total ≈ 1.018  →  Ω_k = −0.018  →  R ≈ 3100 Mpc
+Ω_k = 1 − Ω_total < 0
+R = c / (H₀ √|Ω_k|)
 ```
 
-More generally: R = c / (H₀ √(Ω_k)) (for negative Ω_k = 1 − Ω_total).
+StePS warns, but continues, if the supplied radius and background disagree.
 
-The **inscribed radius** of the dodecahedral fundamental domain (the inradius) is:
-```
-r_in ≈ R · arccos(1/√5) ≈ 0.3094 R
-```
-Set `R_SIM` to this value so that all particles inside the fundamental domain are covered.
+For `H_INDEPENDENT_UNITS 1`, give `PDS_R_CURV` in Mpc/h; StePS divides it
+by `h = HubbleConstant/100` for internal calculations. The curvature check
+uses the converted radius, and snapshot curvature metadata is written back in
+Mpc/h (including the `R_curvature_Mpc` HDF5 attribute). For existing
+Hubble-independent runs whose parameter file used a radius in Mpc, multiply
+that value by `h` to keep the same physical radius. `R_SIM` does not limit the
+PDS domain or the tree.
 
 ---
 

@@ -9,7 +9,7 @@ geometry:
 compute:
   device: "gpu"
 optimizer:
-  iterations: 100
+  iterations: 200
   # For coarse loads, timestep_scale: min_spacing can improve convergence.
   # It changes the trajectory and may require more neighbour-list rebuilds.
 neighbor_search:

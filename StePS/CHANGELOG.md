@@ -19,6 +19,7 @@ All notable changes to the StePS simulation code is documented in this file.
 
 ### Fixed
 - For T^3, the Ewald table is sampled at cell centers.
+- Corrected Hubble-independent simulation radius units in R^3 and S^1xR^2, including geometry-dependent density and force corrections.
 
 ## [v2.0.1.1] - 2026-06-19
 

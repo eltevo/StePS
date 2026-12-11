@@ -85,6 +85,11 @@ double Time, Redshift;
 int gadget_format_conversion(bool allocate_memory)
 {
 	int k;
+	if(header1.HubbleParam <= 0.0)
+	{
+		fprintf(stderr, "Error: Gadget HubbleParam must be positive for conversion to Hubble-dependent units.\n");
+		return -1;
+	}
 	printf("Number of particles = %i\n", NumPart);
   	N = NumPart;
 	printf("Time = %f Redshift= %f\n", Time, (1/Time)-1);
@@ -140,18 +145,10 @@ int gadget_format_conversion(bool allocate_memory)
 	{
 		if(P[k].Type == 1)
 		{
-			if(H0_INDEPENDENT_UNITS == 0)
-			{
-				x[3*k] = (REAL)P[k].Pos[0]/header1.HubbleParam;
-				x[3*k+1] = (REAL)P[k].Pos[1]/header1.HubbleParam;
-				x[3*k+2] = (REAL)P[k].Pos[2]/header1.HubbleParam;
-			}
-			else
-			{
-				x[3*k] = (REAL)P[k].Pos[0];
-				x[3*k+1] = (REAL)P[k].Pos[1];
-				x[3*k+2] = (REAL)P[k].Pos[2];
-			}
+			x[3*k] = (REAL)(P[k].Pos[0]/header1.HubbleParam);
+			x[3*k+1] = (REAL)(P[k].Pos[1]/header1.HubbleParam);
+			x[3*k+2] = (REAL)(P[k].Pos[2]/header1.HubbleParam);
+			M[k] = (REAL)(0.1 * (double)P[k].Mass / header1.HubbleParam);
 		}
 
 	}

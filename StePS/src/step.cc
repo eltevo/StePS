@@ -648,10 +648,12 @@ void step(REAL* x, REAL* v, REAL* F)
 		V_mean /= ((REAL) N);
 		A_mean /= ((REAL) N);
 		F_mean /= ((REAL) N);
-		if(dmax>1.0)
-			printf("Glass making:\tF_max=%e\tA_max = %e\n\t\tdisp-mean=%fMpc\tdisp-maximum = %fMpc\n\t\tV_mean = %e\tV_max = %e\n", Fmax, A_max,dmean,dmax,V_mean,V_max);
+		const double unit_h = H0_INDEPENDENT_UNITS ? H0*UNIT_V/100.0 : 1.0;
+		const char *h_suffix = H0_INDEPENDENT_UNITS ? "/h" : "";
+		if(dmax*unit_h>1.0)
+			printf("Glass making:\tF_max=%e\tA_max = %e\n\t\tdisp-mean=%fMpc%s\tdisp-maximum = %fMpc%s\n\t\tV_mean = %e\tV_max = %e\n", Fmax, A_max,dmean*unit_h,h_suffix,dmax*unit_h,h_suffix,V_mean,V_max);
 		else
-			printf("Glass making:\tF_max=%e\tA_max = %e\n\t\tdisp-mean=%fkpc\tdisp-maximum = %fkpc\n\t\tV_mean = %e\tV_max = %e\n", Fmax, A_max,dmean*1000,dmax*1000,V_mean,V_max);
+			printf("Glass making:\tF_max=%e\tA_max = %e\n\t\tdisp-mean=%fkpc%s\tdisp-maximum = %fkpc%s\n\t\tV_mean = %e\tV_max = %e\n", Fmax, A_max,dmean*unit_h*1000,h_suffix,dmax*unit_h*1000,h_suffix,V_mean,V_max);
 		//saving the logfile for glass making
 		Log_write_glass(F_mean, Fmax, A_mean, A_max, dmean, dmax, V_mean, V_max);
 		#endif

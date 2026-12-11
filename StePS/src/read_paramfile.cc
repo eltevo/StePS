@@ -395,6 +395,11 @@ if(RESTART == 1 && !restart_output_format_valid)
 	RESTART = -2;
 printf("...done.\n\n");
 fclose(param_file);
+if(COSMOLOGY == 1 && H0_INDEPENDENT_UNITS == 1 && H0 <= 0.0)
+{
+	fprintf(stderr, "Error: HubbleConstant must be positive when using Hubble-independent units.\nExiting.\n");
+	exit(-1);
+}
 if(COSMOLOGY == 1)
 {
 	printf("Cosmological parameters:\n------------------------\nOmega_b\t\t%f\nOmega_lambda\t%f\nOmega_m\t\t%f\nOmega_r\t\t%f\nOmega_dm\t%f\nOmega_k\t\t%f\nH0\t\t%f(km/s)/Mpc\na_start\t\t%.14f\t(z_start = %f)\n",Omega_b, Omega_lambda, Omega_m, Omega_r, Omega_m-Omega_b, 1-Omega_m-Omega_lambda-Omega_r, H0*UNIT_V, a_start, (1.0/a_start - 1.0));
@@ -492,6 +497,10 @@ if(PDS_R_CURV <= 0.0)
 	fprintf(stderr, "Error: PDS_R_CURV must be set to a positive value in the parameter file when using POINCARE_DODECAHEDRAL topology.\nExiting.\n");
 	exit(-1);
 }
+if(COSMOLOGY == 1 && H0_INDEPENDENT_UNITS == 1)
+{
+	PDS_R_CURV /= (H0*UNIT_V/100.0);
+}
 printf("PDS curvature radius\t\t%.6g Mpc\n", (double)PDS_R_CURV);
 if(COSMOLOGY == 1)
 {
@@ -553,6 +562,7 @@ if(COSMOLOGY==1)
 	if(H0_INDEPENDENT_UNITS==1)
 	{
 		L /= (H0*UNIT_V/100.0); //Converting the box size to Mpc from Mpc/h
+		Rsim /= (H0*UNIT_V/100.0); //Converting the simulation radius to Mpc from Mpc/h
 		ParticleRadi /= (H0*UNIT_V/100.0); //Converting the particle radii to Mpc from Mpc/h
 	}
 }

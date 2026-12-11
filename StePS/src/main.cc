@@ -165,7 +165,6 @@ double sigma=1;
 bool Allocate_memory; //if true, memory will be allocated for the next loaded snapshot. if false, the memory is already allocated.
 REAL* M;//Particle mass
 REAL* SOFT_LENGTH; //particle softening lengths
-REAL M_tmp;
 double a, a_start,a_prev,a_tmp;//Scalefactor, scalefactor at the starting time, previous scalefactor
 double Omega_m_eff; //Effective Omega_m
 double delta_a;
@@ -569,6 +568,8 @@ int main(int argc, char *argv[])
 		#endif
 		if(RESTART == 1 && prepare_restart() != 0)
 			MPI_Abort(MPI_COMM_WORLD, 1);
+		if(IC_FORMAT == 1 && H0_INDEPENDENT_UNITS == 0)
+			fprintf(stderr, "Warning: Gadget2 binary input positions and masses use Mpc/h and 10^10 Msol/h; output positions and masses use Mpc and 10^11 Msol.\n");
 	}
 	fflush(stdout);
 	BCAST_global_parameters();
@@ -1151,7 +1152,7 @@ int main(int argc, char *argv[])
 			}
 			//Calculating softening lengths for the radial BH force correction
 			//Converting units, if needed
-			if(H0_INDEPENDENT_UNITS != 0 && COSMOLOGY == 1)
+			if(H0_INDEPENDENT_UNITS != 0 && COSMOLOGY == 1 && IC_FORMAT != 1)
 			{
 				if(H0==0.0)
 				{
@@ -1264,14 +1265,15 @@ int main(int argc, char *argv[])
 				//saving the lookup table to a file
 				char CYLINDRICAL_LOOKUP_TABLE_FILENAME[] = "radial_force_table_chang.dat";
 				char CYLINDRICAL_LOOKUP_TABLE_HEADER[128];
-				sprintf(CYLINDRICAL_LOOKUP_TABLE_HEADER, "# Radial force compensation table based on Chang (1988)\n# r[Mpc]    F_r(r,L=%.1f*Lsim)/F_r(L=inf)", 2*ewald_cut);
+				sprintf(CYLINDRICAL_LOOKUP_TABLE_HEADER, "# Radial force compensation table based on Chang (1988)\n# r[%s]    F_r(r,L=%.1f*Lsim)/F_r(L=inf)", H0_INDEPENDENT_UNITS ? "Mpc/h" : "Mpc", 2*ewald_cut);
 				if(snprintf(CYLINDRICAL_LOOKUP_TABLE_PATH, sizeof(CYLINDRICAL_LOOKUP_TABLE_PATH), "%s%s", OUT_DIR, CYLINDRICAL_LOOKUP_TABLE_FILENAME) < 0)
 				{
 					fprintf(stderr, "Error: The name of the ewald table got truncated.\nAborting.\n");
 					abort();
 				}
 				printf("Saving the radial BH force correction table into %s\n\n", CYLINDRICAL_LOOKUP_TABLE_PATH);
-				save_function_to_ascii_table(CYLINDRICAL_LOOKUP_TABLE_PATH, Rsim/(REAL)RADIAL_FORCE_TABLE_SIZE, Rsim, Rsim/(REAL)RADIAL_FORCE_TABLE_SIZE, RADIAL_FORCE_TABLE, RADIAL_FORCE_TABLE_SIZE, CYLINDRICAL_LOOKUP_TABLE_HEADER);
+				REAL output_radius = H0_INDEPENDENT_UNITS ? Rsim*(REAL)(H0*UNIT_V/100.0) : Rsim;
+				save_function_to_ascii_table(CYLINDRICAL_LOOKUP_TABLE_PATH, output_radius/(REAL)RADIAL_FORCE_TABLE_SIZE, output_radius, output_radius/(REAL)RADIAL_FORCE_TABLE_SIZE, RADIAL_FORCE_TABLE, RADIAL_FORCE_TABLE_SIZE, CYLINDRICAL_LOOKUP_TABLE_HEADER);
 			}
 		#elif defined(PERIODIC_Z)
 			// in cylindrically symmetric (S^1xR^2) simulations, the radial force is proportional to the mass in a unit cylinder
@@ -1567,7 +1569,7 @@ int main(int argc, char *argv[])
 			#endif
 		}
 		//Converting units, if needed
-		if(H0_INDEPENDENT_UNITS != 0 && COSMOLOGY == 1)
+		if(H0_INDEPENDENT_UNITS != 0 && COSMOLOGY == 1 && IC_FORMAT != 1)
 		{
 			if(H0==0.0)
 			{
@@ -1584,6 +1586,16 @@ int main(int argc, char *argv[])
 				M[i] /= H0_dimless; //converting masses
 			}
 		}
+		#ifdef PERIODIC
+		if(IC_FORMAT == 1 && COSMOLOGY == 1 && COMOVING_INTEGRATION == 1)
+		{
+			const double critical_density = 3.0*H0*H0/(8.0*pi);
+			const REAL particle_mass = Omega_m*critical_density*pow(L, 3.0)/((REAL) N);
+			printf("Every particle has the same mass in periodic cosmological simulations, if the input is in GADGET format.\nM=%.10f*10e+11M_sol\n", particle_mass);
+			for(i=0; i<N; i++)
+				M[i] = particle_mass;
+		}
+		#endif
 		//Rescaling speeds. We are using the same convention that the Gadget uses: http://wwwmpa.mpa-garching.mpg.de/gadget/gadget-list/0113.html
 		if(COSMOLOGY == 1 && COMOVING_INTEGRATION == 1)
 		{
@@ -1753,23 +1765,7 @@ int main(int argc, char *argv[])
 			// in spherically symmetric (R^3) simulations, the radial force is proportional to the mass in a unit sphere
 			mass_in_unit_sphere = (REAL) (4.0*pi*rho_crit*Omega_m/3.0);
 		#endif
-		M_tmp = Omega_m*rho_crit*pow(L, 3.0)/((REAL) N); //Assuming DM only case
 		#if defined(PERIODIC) || defined(PERIODIC_Z)
-			if(IC_FORMAT == 1)
-			{
-				#if defined(PERIODIC)
-				M_tmp = Omega_m*rho_crit*pow(L, 3.0)/((REAL) N); //Assuming DM only case
-				if(rank == 0)
-				{
-					printf("Every particle has the same mass in periodic cosmological simulations, if the input is in GADGET format.\nM=%.10f*10e+11M_sol\n", M_tmp);
-				}
-				//Every particle has the same mass in periodic cosmological simulations, if the IC is in GADGET format
-				for(i=0; i<N; i++)
-				{
-					M[i] = M_tmp;
-				}
-				#endif
-			}
 			//Calculating the total mean desity of the simulation volume
 			//in here we sum the total particle mass with Kahan summation
 			REAL rho_mean_full_box = 0.0;
