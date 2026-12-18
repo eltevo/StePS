@@ -20,7 +20,26 @@
 
 import sys
 import time
-from pygadgetreader import *
+# pygadgetreader and glio are only needed for legacy binary Gadget snapshots;
+# keep them optional so the HDF5 path works without these (unpackaged) modules.
+try:
+    from pygadgetreader import *
+except ImportError:
+    pass
+try:
+    from past.translation import autotranslate
+    autotranslate(['glio'])
+    import glio
+except ImportError:
+    pass
+finally:
+    # the autotranslate import hook intercepts ALL later imports (h5py, astropy, ...)
+    # and chokes on compiled modules -- always uninstall it after the glio attempt
+    try:
+        from past.translation import remove_hooks
+        remove_hooks()
+    except ImportError:
+        pass
 import numpy as np
 import h5py
 from astropy.units import solMass,Mpc,m,s
@@ -259,7 +278,7 @@ def Load_params_from_gadget_snap(FILENAME):
     }
 
 
-def writeHDF5snapshot(dataarray, outputfilename, Linearsize, Redshift, OmegaM, OmegaL, HubbleParam, precision):
+def writeHDF5snapshot(dataarray, outputfilename, Linearsize, Redshift, OmegaM, OmegaL, HubbleParam, precision, Rsim=0.0):
     '''
     Function for writing out IC in hdf5 format.
     Parameters:
@@ -292,6 +311,7 @@ def writeHDF5snapshot(dataarray, outputfilename, Linearsize, Redshift, OmegaM, O
     header_group.attrs['Time'] = np.double(1.0/(Redshift+1))
     header_group.attrs['Redshift'] = np.double(Redshift)
     header_group.attrs['BoxSize'] = np.double(Linearsize)
+    header_group.attrs['SimulationRadius'] = np.double(Rsim)
     header_group.attrs['NumFilesPerSnapshot'] = int(1)
     header_group.attrs['Omega0'] = np.double(OmegaM)
     header_group.attrs['OmegaLambda'] = np.double(OmegaL)

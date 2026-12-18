@@ -1,0 +1,49 @@
+GEOMETRY = "dodecahedral"
+
+R_CURV = 310
+PERIODIC = [0, 0, 0]
+R_3D = 97.3893722613
+D_4D = 75
+RCRIT = 0
+BIN_MODE = "omega"
+NRBINS = 224
+COI = [0, 0, 0]
+TYPE = "glass"
+NGRID = 32
+NPART = 0
+NSHELL = 12288
+INPUT_GLASS = "/data/steps/dodecahedral/glasses/Glass_PDS_N131k.hdf5"
+IC_DIR = "/home/nebula/projects/stepsic/validation/seed-spread/runs/medium/cache/pds_ic_1"
+IC_PREFIX = "stepsic"
+COSMOLOGY = "Planck2018EE+BAO"
+
+
+
+
+SPECTRUM = "camb"
+RESCALE_SIGMA8 = true
+NONLINEAR = false
+HALOFIT = "mead2020"
+SEED = 1
+COMOVING = true
+HINDEPENDENT = false
+LPTORDER = 1
+NMESH = 128
+REDSHIFT = 31
+INTERPOLATION = "tsc"
+COMPENSATE = true
+SPHEREMODE = false
+PAIRED = false
+FIXED = false
+COMPLEMENTARY = false
+NMESHSAMPLES = 7
+ROTATE = 0.0
+IC_FORMAT = "hdf5"
+USE_DOUBLE = true
+SAVE_WHITE_NOISE = false
+SAVE_SPECTRUM = true
+UNIT_L_IN_CM = 3.085677581491367e24
+UNIT_M_IN_G = 1.9884098706980508e44
+UNIT_V_IN_KMPS = 1.0
+INPUT_SPECTRUM = "none"
+INPUT_SPECTRUM_UNIT_L_IN_CM = 3.085677581491367e24

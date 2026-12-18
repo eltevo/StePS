@@ -1,0 +1,37 @@
+Cosmological parameters:
+------------------------
+Omega_b		0.0
+Omega_lambda	0.6889
+Omega_m		0.3111
+Omega_r		0.0
+HubbleConstant	67.66
+a_start		0.0078125
+a_max		1.0
+
+
+Simulation parameters:
+-----------------------
+COSMOLOGY	1
+IS_PERIODIC	3
+COMOVING_INTEGRATION	1
+L_BOX		100.0
+R_SIM		750.0
+IC_FILE 	./examples/ics/IC_S1R2_D1500_Lz100_D4D35_z127.hdf5
+IC_FORMAT	2
+OUT_DIR		./examples/LCDM_cylindrical_Lz100_D1500/
+OUT_LST		./outredshifts.txt
+OUTPUT_TIME_VARIABLE	1
+OUTPUT_FORMAT	2
+REDSHIFT_CONE	0
+MIN_REDSHIFT	0.0003012504
+ACC_PARAM	0.0125
+STEP_MIN		0.00002
+STEP_MAX           0.03125
+PARTICLE_RADII  0.04215677
+FIRST_T_OUT	9.0
+H_OUT		1.0
+RADIAL_BH_FORCE_CORRECTION  		1
+GLASS_FILE_FOR_BH_FORCE_CORRECTION	/home/gracz/Work/Glasses/Cylindrical/Glass_Cylindrical_Lz100_R750_DS35_N1M_ordered.hdf5
+RADIAL_BH_FORCE_TABLE_SIZE		63
+RADIAL_BH_FORCE_TABLE_ITERATION		31
+RESTART     0

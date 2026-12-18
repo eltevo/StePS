@@ -1,0 +1,32 @@
+\documentclass[11pt]{article}
+\usepackage{fontspec}
+\setmainfont{DejaVu Serif}
+\setsansfont{DejaVu Sans}
+\setmonofont{DejaVu Sans Mono}
+\usepackage{geometry}
+\usepackage{amsmath}
+\usepackage{unicode-math}
+\setmathfont{DejaVu Math TeX Gyre}
+\usepackage{calc}
+\usepackage{graphicx}
+\usepackage{longtable,booktabs,array}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\geometry{margin=25mm}
+\hypersetup{colorlinks=true,linkcolor=blue,urlcolor=blue}
+\providecommand{\tightlist}{\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}}
+\providecommand{\real}[1]{#1}
+$if(highlighting-macros)$
+$highlighting-macros$
+$endif$
+\title{$title$}
+\author{StePS}
+\date{}
+\begin{document}
+\maketitle
+$if(toc)$
+\tableofcontents
+\bigskip
+$endif$
+$body$
+\end{document}
